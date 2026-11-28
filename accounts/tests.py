@@ -3,7 +3,7 @@ from django.urls import reverse
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APITestCase
 
-from .models import User
+from .models import Order, User
 
 FAVORITES_URL = "/api/auth/me/favorites/"
 
@@ -490,3 +490,130 @@ class TextLengthLimitTests(APITestCase):
         response = self.client.post("/api/auth/me/children/", {"name": "Ava", "allergy_notes": "x" * 1001}, format="json")
         self.assertEqual(response.status_code, 400)
         self.assertIn("allergy_notes", response.data)
+
+
+from unittest import mock
+
+import stripe as stripe_lib
+from django.test import override_settings
+
+
+def stripe_obj(data):
+    return stripe_lib.StripeObject.construct_from(data, "sk_test_fake")
+
+
+@override_settings(STRIPE_SECRET_KEY="sk_test_fake", STRIPE_WEBHOOK_SECRET="whsec_fake")
+class StripeBillingTests(APITestCase):
+    """Stripe is mocked: these check what we ask Stripe for and how we record the results."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(email="parent@example.test", password="test-pass-123")
+        self.client.force_authenticate(self.user)
+
+    def place_order(self):
+        response = self.client.post(ORDERS_URL, {"items": [{"meal_id": 1, "quantity": 2}], "delivery": DELIVERY}, format="json")
+        return response.data["id"]
+
+    def paid_session(self, order_id, user_id=None):
+        return stripe_obj({
+            "id": "cs_test_123", "payment_status": "paid", "status": "complete", "payment_intent": "pi_123",
+            "customer": "cus_123",
+            "metadata": {"kind": "order", "order_id": str(order_id), "user_id": str(user_id or self.user.pk)},
+        })
+
+    @mock.patch("accounts.billing.stripe.checkout.Session.create")
+    def test_pay_order_creates_checkout_with_server_prices(self, create):
+        create.return_value = stripe_obj({"id": "cs_test_123", "url": "https://checkout.stripe.com/c/pay/cs_test_123"})
+        order_id = self.place_order()
+
+        response = self.client.post(f"{ORDERS_URL}{order_id}/pay/", HTTP_ORIGIN="https://beccaskitchen.netlify.app")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["url"], "https://checkout.stripe.com/c/pay/cs_test_123")
+        kwargs = create.call_args.kwargs
+        self.assertEqual(kwargs["mode"], "payment")
+        amounts = [(li["price_data"]["unit_amount"], li["quantity"]) for li in kwargs["line_items"]]
+        self.assertEqual(amounts, [(550, 2), (500, 1)])  # 2 x $5.50 + $5 delivery
+        self.assertTrue(kwargs["success_url"].startswith(f"https://beccaskitchen.netlify.app/orders/{order_id}?checkout=success"))
+        self.assertEqual(Order.objects.get(pk=order_id).stripe_checkout_session_id, "cs_test_123")
+
+    @mock.patch("accounts.billing.stripe.checkout.Session.retrieve")
+    def test_confirm_marks_order_paid_once_and_audits_it(self, retrieve):
+        order_id = self.place_order()
+        retrieve.return_value = self.paid_session(order_id)
+
+        for _ in range(2):  # Returning twice (or webhook + return) must not double-record.
+            response = self.client.post("/api/auth/me/billing/confirm/", {"session_id": "cs_test_123"}, format="json")
+            self.assertEqual(response.status_code, 200)
+
+        order = Order.objects.get(pk=order_id)
+        self.assertEqual(order.payment_status, "paid")
+        self.assertEqual(order.stripe_payment_intent_id, "pi_123")
+        self.assertEqual(order.events.filter(event_type="paid").count(), 1)
+        self.assertEqual(self.client.get("/api/auth/me/balance/").data["balance"], "0.00")
+        # Paid orders can't be cancelled by the customer (refunds are manual).
+        self.assertEqual(self.client.post(f"{ORDERS_URL}{order_id}/cancel/").status_code, 400)
+
+    @mock.patch("accounts.billing.stripe.checkout.Session.retrieve")
+    def test_cannot_confirm_someone_elses_session(self, retrieve):
+        order_id = self.place_order()
+        other = User.objects.create_user(email="other@example.test", password="test-pass-123")
+        retrieve.return_value = self.paid_session(order_id)
+        self.client.force_authenticate(other)
+        response = self.client.post("/api/auth/me/billing/confirm/", {"session_id": "cs_test_123"}, format="json")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(Order.objects.get(pk=order_id).payment_status, "unpaid")
+
+    def test_paid_plans_cannot_be_set_without_checkout(self):
+        response = self.client.patch("/api/auth/me/subscription/", {"subscription_plan": "premium"}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.subscription_plan, "free")
+
+    @mock.patch("accounts.billing.stripe.Product.retrieve")
+    @mock.patch("accounts.billing.stripe.checkout.Session.create")
+    def test_plan_checkout_then_webhook_activates_plan(self, create, _product):
+        create.return_value = stripe_obj({"id": "cs_sub", "url": "https://checkout.stripe.com/c/pay/cs_sub"})
+        response = self.client.post("/api/auth/me/billing/plan-checkout/", {"plan": "basic"}, format="json")
+        self.assertEqual(response.status_code, 200)
+        kwargs = create.call_args.kwargs
+        self.assertEqual(kwargs["mode"], "subscription")
+        self.assertEqual(kwargs["line_items"][0]["price_data"]["unit_amount"], 4500)
+        self.assertEqual(kwargs["line_items"][0]["price_data"]["recurring"], {"interval": "week"})
+
+        event = stripe_obj({"type": "checkout.session.completed", "data": {"object": {
+            "id": "cs_sub", "status": "complete", "customer": "cus_9", "subscription": "sub_9",
+            "metadata": {"kind": "subscription", "user_id": str(self.user.pk), "plan": "basic"},
+        }}})
+        with mock.patch("accounts.billing.stripe.Webhook.construct_event", return_value=event) as construct:
+            webhook = self.client.generic("POST", "/api/auth/billing/webhook/", b"{}", HTTP_STRIPE_SIGNATURE="t=1,v1=x")
+        self.assertEqual(webhook.status_code, 200)
+        construct.assert_called_once_with(b"{}", "t=1,v1=x", "whsec_fake")
+        self.user.refresh_from_db()
+        self.assertEqual((self.user.subscription_plan, self.user.stripe_subscription_id), ("basic", "sub_9"))
+
+        # Stripe cancels it (e.g. card failed for good) -> back to free.
+        ended = stripe_obj({"type": "customer.subscription.deleted", "data": {"object": {"id": "sub_9", "status": "canceled"}}})
+        with mock.patch("accounts.billing.stripe.Webhook.construct_event", return_value=ended):
+            self.client.generic("POST", "/api/auth/billing/webhook/", b"{}", HTTP_STRIPE_SIGNATURE="t=1,v1=x")
+        self.user.refresh_from_db()
+        self.assertEqual((self.user.subscription_plan, self.user.stripe_subscription_id), ("free", ""))
+
+    def test_webhook_rejects_bad_signature(self):
+        response = self.client.generic("POST", "/api/auth/billing/webhook/", b"{}", HTTP_STRIPE_SIGNATURE="bogus")
+        self.assertEqual(response.status_code, 400)
+
+    @mock.patch("accounts.billing.stripe.Subscription.cancel")
+    def test_switching_to_free_cancels_the_stripe_subscription(self, cancel):
+        self.user.subscription_plan, self.user.stripe_subscription_id = "premium", "sub_1"
+        self.user.save()
+        response = self.client.patch("/api/auth/me/subscription/", {"subscription_plan": "free"}, format="json")
+        self.assertEqual(response.status_code, 200)
+        cancel.assert_called_once_with("sub_1", api_key="sk_test_fake")
+        self.user.refresh_from_db()
+        self.assertEqual((self.user.subscription_plan, self.user.stripe_subscription_id), ("free", ""))
+
+    @override_settings(STRIPE_SECRET_KEY="")
+    def test_pay_without_stripe_key_is_a_clear_503(self):
+        order_id = self.place_order()
+        self.assertEqual(self.client.post(f"{ORDERS_URL}{order_id}/pay/").status_code, 503)

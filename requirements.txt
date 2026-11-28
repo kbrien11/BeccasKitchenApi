@@ -8,3 +8,4 @@ python-decouple==3.8
 sqlparse==0.6.1
 typing_extensions==4.16.0
 gunicorn==23.0.0
+stripe==17.1.0

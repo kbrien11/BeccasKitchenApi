@@ -192,7 +192,7 @@ class OrderSerializer(serializers.ModelSerializer):
         ]
 
     def get_can_cancel(self, order):
-        return order.status == Order.Status.PENDING
+        return order.status == Order.Status.PENDING and order.payment_status == Order.PaymentStatus.UNPAID
 
 
 class ChildSerializer(serializers.ModelSerializer):
