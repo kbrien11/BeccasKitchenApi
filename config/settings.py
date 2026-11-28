@@ -25,9 +25,13 @@ STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 
 # Optional: additional folders containing static files
-STATICFILES_DIRS = [
-    BASE_DIR / "static",
-]
+STATICFILES_DIRS = [path for path in [BASE_DIR / "static"] if path.exists()]
+
+# WhiteNoise serves the admin's CSS/JS from gunicorn on Render (collected by build.sh).
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedStaticFilesStorage"},
+}
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
@@ -92,6 +96,7 @@ ADMIN_URL = config("ADMIN_URL", default="bk-staff/")
 # Application definition
 
 INSTALLED_APPS = [
+      "unfold",  # Admin theme; must come before django.contrib.admin.
       "django.contrib.admin",
        "django.contrib.auth",
        "django.contrib.contenttypes",
@@ -109,6 +114,7 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
    "corsheaders.middleware.CorsMiddleware",
       "django.middleware.security.SecurityMiddleware",
+      "whitenoise.middleware.WhiteNoiseMiddleware",
       "django.contrib.sessions.middleware.SessionMiddleware",
       "django.middleware.common.CommonMiddleware",
       "django.middleware.csrf.CsrfViewMiddleware",
@@ -122,7 +128,7 @@ ROOT_URLCONF = 'config.urls'
 TEMPLATES = [
     {
         'BACKEND': 'django.template.backends.django.DjangoTemplates',
-        'DIRS': [],
+        'DIRS': [BASE_DIR / "templates"],  # Project overrides, e.g. the admin dashboard.
         'APP_DIRS': True,
         'OPTIONS': {
             'context_processors': [
@@ -225,3 +231,76 @@ REST_FRAMEWORK = {
 STRIPE_SECRET_KEY = config("STRIPE_SECRET_KEY", default="")
 # Signing secret for the webhook endpoint (whsec_...), from the Stripe dashboard or `stripe listen`.
 STRIPE_WEBHOOK_SECRET = config("STRIPE_WEBHOOK_SECRET", default="")
+
+# --- Admin theme (django-unfold) -------------------------------------------------
+from django.urls import reverse_lazy  # noqa: E402
+
+
+def _sage(lightness, chroma):
+    return f"oklch({lightness}% {chroma} 135)"
+
+
+def _cream(lightness, chroma):
+    return f"oklch({lightness}% {chroma} 95)"
+
+
+UNFOLD = {
+    "SITE_TITLE": "Becca's Kitchen",
+    "SITE_HEADER": "Becca's Kitchen",
+    "SITE_SUBHEADER": "Kitchen admin",
+    "SITE_SYMBOL": "eco",  # Leaf icon, matching the site's logo.
+    "SITE_URL": "https://beccaskitchen.netlify.app",
+    "SHOW_VIEW_ON_SITE": False,
+    "DASHBOARD_CALLBACK": "accounts.dashboard.dashboard_callback",
+    "ENVIRONMENT": "accounts.dashboard.environment_callback",
+    "COLORS": {
+        # Warm cream neutrals and the site's sage green.
+        "base": {
+            "50": _cream(98.6, 0.004), "100": _cream(96.6, 0.007), "200": _cream(92.6, 0.01),
+            "300": _cream(86.5, 0.013), "400": _cream(70.5, 0.017), "500": _cream(55.5, 0.02),
+            "600": _cream(45, 0.02), "700": _cream(37.5, 0.018), "800": _cream(28, 0.015),
+            "900": _cream(21.5, 0.012), "950": _cream(14, 0.01),
+        },
+        "primary": {
+            "50": _sage(97.5, 0.014), "100": _sage(94.8, 0.026), "200": _sage(89.8, 0.045),
+            "300": _sage(82.5, 0.065), "400": _sage(71.5, 0.08), "500": _sage(60, 0.085),
+            "600": _sage(51, 0.078), "700": _sage(44, 0.066), "800": _sage(37, 0.054),
+            "900": _sage(31, 0.042), "950": _sage(22, 0.03),
+        },
+    },
+    "SIDEBAR": {
+        "show_search": True,
+        "show_all_applications": False,
+        "navigation": [
+            {
+                "title": "Kitchen",
+                "items": [
+                    {"title": "Dashboard", "icon": "space_dashboard", "link": reverse_lazy("admin:index")},
+                    {
+                        "title": "Awaiting confirmation",
+                        "icon": "notifications_active",
+                        "link": lambda request: f"{reverse_lazy('admin:accounts_order_changelist')}?status__exact=pending",
+                        "badge": "accounts.dashboard.awaiting_badge",
+                    },
+                    {"title": "All orders", "icon": "receipt_long", "link": reverse_lazy("admin:accounts_order_changelist")},
+                    {"title": "Order history log", "icon": "history", "link": reverse_lazy("admin:accounts_orderevent_changelist")},
+                ],
+            },
+            {
+                "title": "Families",
+                "items": [
+                    {"title": "Customers", "icon": "group", "link": reverse_lazy("admin:accounts_user_changelist")},
+                    {"title": "Little ones", "icon": "child_care", "link": reverse_lazy("admin:accounts_child_changelist")},
+                    {"title": "Favorites", "icon": "favorite", "link": reverse_lazy("admin:accounts_favorite_changelist")},
+                ],
+            },
+            {
+                "title": "Settings",
+                "collapsible": True,
+                "items": [
+                    {"title": "Staff groups", "icon": "admin_panel_settings", "link": reverse_lazy("admin:auth_group_changelist")},
+                ],
+            },
+        ],
+    },
+}

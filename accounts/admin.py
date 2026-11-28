@@ -1,20 +1,30 @@
 from django.contrib import admin, messages
+from django.contrib.auth.admin import GroupAdmin as BaseGroupAdmin
+from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
+from django.contrib.auth.models import Group
+from unfold.admin import ModelAdmin, TabularInline
+from unfold.decorators import display
+from unfold.forms import AdminPasswordChangeForm, UserChangeForm, UserCreationForm
 
-from .models import Child, Favorite, MealTasting, Order, OrderEvent, OrderItem
+from .dashboard import PAYMENT_BADGES, STATUS_BADGES
+from .models import Child, Favorite, MealTasting, Order, OrderEvent, OrderItem, User
 from .orders import DELIVERY_FIELDS, OrderError, change_status, mark_paid, record_field_changes
 
 
-class OrderItemInline(admin.TabularInline):
+# --- Orders ---------------------------------------------------------------------
+
+class OrderItemInline(TabularInline):
     model = OrderItem
     extra = 0
     can_delete = False
     readonly_fields = ["meal_id", "name", "unit_price", "quantity"]
+    tab = True
 
     def has_add_permission(self, request, obj=None):
         return False
 
 
-class OrderEventInline(admin.TabularInline):
+class OrderEventInline(TabularInline):
     """Read-only audit trail shown on each order."""
 
     model = OrderEvent
@@ -22,6 +32,8 @@ class OrderEventInline(admin.TabularInline):
     can_delete = False
     fields = ["created_at", "event_type", "from_status", "to_status", "actor", "changes", "note", "ip_address"]
     readonly_fields = fields
+    verbose_name_plural = "History"
+    tab = True
 
     def has_add_permission(self, request, obj=None):
         return False
@@ -31,10 +43,13 @@ class OrderEventInline(admin.TabularInline):
 
 
 @admin.register(Order)
-class OrderAdmin(admin.ModelAdmin):
-    list_display = ["id", "user", "status", "payment_status", "total", "created_at"]
+class OrderAdmin(ModelAdmin):
+    list_display = ["order_number", "customer", "status_badge", "payment_badge", "meals", "total_display", "created_at"]
+    list_display_links = ["order_number", "customer"]
     list_filter = ["status", "payment_status", "created_at"]
-    search_fields = ["id", "user__email", "last_name", "address"]
+    search_fields = ["id", "user__email", "first_name", "last_name", "address", "zip_code"]
+    list_per_page = 50
+    date_hierarchy = "created_at"
     readonly_fields = [
         "user",
         "subtotal",
@@ -42,13 +57,92 @@ class OrderAdmin(admin.ModelAdmin):
         "total",
         "payment_status",
         "paid_at",
+        "stripe_checkout_session_id",
+        "stripe_payment_intent_id",
         "created_at",
         "updated_at",
     ]
+    fieldsets = [
+        ("Order", {"fields": ["user", "status", "created_at", "updated_at"]}),
+        ("Delivery", {"fields": [
+            ("first_name", "last_name"),
+            ("email", "phone"),
+            "address",
+            "apartment",
+            ("city", "state", "zip_code"),
+            "delivery_instructions",
+        ]}),
+        ("Payment", {"fields": [
+            ("subtotal", "delivery_fee", "total"),
+            ("payment_status", "paid_at"),
+            "stripe_checkout_session_id",
+            "stripe_payment_intent_id",
+        ]}),
+    ]
     inlines = [OrderItemInline, OrderEventInline]
-    actions = ["mark_selected_paid"]
+    actions = ["confirm_orders", "send_out_orders", "mark_delivered", "mark_selected_paid"]
 
-    @admin.action(description="Mark selected orders as paid")
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related("user").prefetch_related("items")
+
+    @display(description="Order", ordering="id")
+    def order_number(self, order):
+        return f"#{order.pk}"
+
+    @display(description="Customer", header=True)
+    def customer(self, order):
+        # Header display: [title, subtitle].
+        return [f"{order.first_name} {order.last_name}".strip() or order.user.email, order.user.email]
+
+    @display(description="Status", ordering="status", label={key: badge[1] for key, badge in STATUS_BADGES.items()})
+    def status_badge(self, order):
+        return order.status, STATUS_BADGES[order.status][0]
+
+    @display(description="Payment", ordering="payment_status", empty_value="—", label={key: badge[1] for key, badge in PAYMENT_BADGES.items()})
+    def payment_badge(self, order):
+        if order.status == Order.Status.CANCELLED:
+            return None  # Shown as a plain dash.
+        return order.payment_status, PAYMENT_BADGES[order.payment_status][0]
+
+    @display(description="Total", ordering="total")
+    def total_display(self, order):
+        return f"${order.total}"
+
+    @display(description="Meals")
+    def meals(self, order):
+        return sum(item.quantity for item in order.items.all())
+
+    # One-click status changes. Each goes through change_status, so it's validated and audited.
+    def _move(self, request, queryset, new_status, verb):
+        moved, skipped = 0, []
+        for order in queryset:
+            try:
+                change_status(order, new_status, actor=request.user, request=request, note="Changed in admin")
+                moved += 1
+            except OrderError:
+                skipped.append(f"#{order.pk}")
+        if moved:
+            self.message_user(request, f"{verb} {moved} order(s).", messages.SUCCESS)
+        if skipped:
+            self.message_user(
+                request,
+                f"Skipped {', '.join(skipped)}: they can't move to \"{STATUS_BADGES[new_status][0]}\" from their current status.",
+                messages.WARNING,
+            )
+
+    @admin.action(description="Confirm: accept selected orders")
+    def confirm_orders(self, request, queryset):
+        self._move(request, queryset, Order.Status.CONFIRMED, "Confirmed")
+
+    @admin.action(description="Out for delivery")
+    def send_out_orders(self, request, queryset):
+        self._move(request, queryset, Order.Status.OUT_FOR_DELIVERY, "Sent out")
+
+    @admin.action(description="Delivered")
+    def mark_delivered(self, request, queryset):
+        self._move(request, queryset, Order.Status.DELIVERED, "Delivered")
+
+    @admin.action(description="Mark selected orders as paid (cash, etc.)")
     def mark_selected_paid(self, request, queryset):
         paid, skipped = 0, 0
         for order in queryset:
@@ -86,7 +180,7 @@ class OrderAdmin(admin.ModelAdmin):
 
 
 @admin.register(OrderEvent)
-class OrderEventAdmin(admin.ModelAdmin):
+class OrderEventAdmin(ModelAdmin):
     """Searchable, read-only view of the whole audit log."""
 
     list_display = ["created_at", "order", "event_type", "from_status", "to_status", "actor"]
@@ -103,20 +197,84 @@ class OrderEventAdmin(admin.ModelAdmin):
         return False
 
 
+# --- Families -------------------------------------------------------------------
+
+class CustomerCreationForm(UserCreationForm):
+    class Meta(UserCreationForm.Meta):
+        model = User
+        fields = ("email",)
+
+
+class CustomerChangeForm(UserChangeForm):
+    class Meta(UserChangeForm.Meta):
+        model = User
+        fields = "__all__"
+
+
+PLAN_BADGES = {
+    User.SubscriptionPlan.FREE: ("Pick & choose", "default"),
+    User.SubscriptionPlan.BASIC: ("Basic weekly", "info"),
+    User.SubscriptionPlan.PREMIUM: ("Premium weekly", "success"),
+}
+
+
+@admin.register(User)
+class UserAdmin(BaseUserAdmin, ModelAdmin):
+    """Parents' accounts (and staff). New customers sign up on the website."""
+
+    form = CustomerChangeForm
+    add_form = CustomerCreationForm
+    change_password_form = AdminPasswordChangeForm
+
+    list_display = ["person", "plan_badge", "is_staff", "date_joined"]
+    list_filter = ["subscription_plan", "is_staff", "is_active", "date_joined"]
+    search_fields = ["email", "first_name", "last_name"]
+    ordering = ["-date_joined"]
+    readonly_fields = ["stripe_customer_id", "stripe_subscription_id", "last_login", "date_joined"]
+    fieldsets = [
+        (None, {"fields": ["email", "password"]}),
+        ("Family", {"fields": [("first_name", "last_name")]}),
+        ("Plan & billing", {"fields": ["subscription_plan", "stripe_customer_id", "stripe_subscription_id"]}),
+        ("Staff access", {"classes": ["collapse"], "fields": ["is_active", "is_staff", "is_superuser", "groups"]}),
+        ("Dates", {"classes": ["collapse"], "fields": ["last_login", "date_joined"]}),
+    ]
+    add_fieldsets = [(None, {"classes": ["wide"], "fields": ["email", "password1", "password2"]})]
+
+    @display(description="Customer", header=True, ordering="email")
+    def person(self, user):
+        return [f"{user.first_name} {user.last_name}".strip() or user.email, user.email]
+
+    @display(description="Plan", ordering="subscription_plan", label={key: badge[1] for key, badge in PLAN_BADGES.items()})
+    def plan_badge(self, user):
+        return user.subscription_plan, PLAN_BADGES[user.subscription_plan][0]
+
+
+admin.site.unregister(Group)
+
+
+@admin.register(Group)
+class GroupAdmin(BaseGroupAdmin, ModelAdmin):
+    pass
+
+
 @admin.register(Favorite)
-class FavoriteAdmin(admin.ModelAdmin):
+class FavoriteAdmin(ModelAdmin):
     list_display = ["user", "meal_id", "created_at"]
     search_fields = ["user__email"]
 
 
-class MealTastingInline(admin.TabularInline):
+class MealTastingInline(TabularInline):
     model = MealTasting
     extra = 0
     fields = ["tried_on", "meal_id", "reaction", "note"]
 
 
 @admin.register(Child)
-class ChildAdmin(admin.ModelAdmin):
+class ChildAdmin(ModelAdmin):
     list_display = ["name", "user", "allergens", "created_at"]
     search_fields = ["name", "user__email"]
     inlines = [MealTastingInline]
+
+
+# Header text on the admin home page (default: "Site administration").
+admin.site.index_title = "Kitchen dashboard"
