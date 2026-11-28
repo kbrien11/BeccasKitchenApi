@@ -1,0 +1,60 @@
+{% extends 'admin/base.html' %}
+{% load i18n unfold %}
+
+{% block title %}Kitchen dashboard | {{ site_title|default:_('Django site admin') }}{% endblock %}
+
+{% block branding %}
+    {% include "unfold/helpers/site_branding.html" %}
+{% endblock %}
+
+{% block content %}
+    <div class="flex flex-col gap-8">
+        <div>
+            <h1 class="font-semibold text-2xl text-font-important-light tracking-tight dark:text-font-important-dark">
+                Hello{% if request.user.first_name %}, {{ request.user.first_name }}{% endif %}.
+            </h1>
+            <p class="leading-relaxed mb-0 text-sm">Here's what's happening in the kitchen.</p>
+        </div>
+
+
+        <div class="flex flex-col gap-4 lg:flex-row lg:gap-8">
+            {% for stat in kitchen_stats %}
+                {% component "unfold/components/card.html" with href=stat.href icon=stat.icon %}
+                    <p class="leading-relaxed mb-0 text-sm">{{ stat.title }}</p>
+                    <div class="font-semibold text-2xl text-font-important-light tracking-tight dark:text-font-important-dark">{{ stat.value }}</div>
+                    <p class="leading-relaxed mb-0 text-sm">{{ stat.note }}</p>
+                {% endcomponent %}
+            {% endfor %}
+        </div>
+
+        <div class="flex flex-col gap-4 lg:flex-row lg:gap-8">
+            {% for stat in money_stats %}
+                {% component "unfold/components/card.html" with href=stat.href icon=stat.icon %}
+                    <p class="leading-relaxed mb-0 text-sm">{{ stat.title }}</p>
+                    <div class="font-semibold text-2xl text-font-important-light tracking-tight dark:text-font-important-dark">{{ stat.value }}</div>
+                    <p class="leading-relaxed mb-0 text-sm">{{ stat.note }}</p>
+                {% endcomponent %}
+            {% endfor %}
+        </div>
+
+        {% component "unfold/components/card.html" with title="Latest orders" %}
+            {% if recent_orders %}
+                {% for row in recent_orders %}
+                    <a href="{{ row.href }}" class="flex flex-row items-center gap-4 py-3 {% if not forloop.last %}border-b border-base-200 dark:border-base-800{% endif %}">
+                        <span class="grow">
+                            <span class="font-semibold text-font-important-light dark:text-font-important-dark">Order #{{ row.order.pk }}</span>
+                            <span class="block text-sm">{{ row.order.first_name }} {{ row.order.last_name }} · {{ row.meals }} meal{{ row.meals|pluralize }} · {{ row.order.created_at|date:"M j, g:i A" }}</span>
+                        </span>
+                        {% include "unfold/helpers/label.html" with text=row.status.0 type=row.status.1 %}
+                        {% if row.order.status != "cancelled" %}
+                            {% include "unfold/helpers/label.html" with text=row.payment.0 type=row.payment.1 %}
+                        {% endif %}
+                        <span class="font-semibold text-font-important-light dark:text-font-important-dark">${{ row.order.total }}</span>
+                    </a>
+                {% endfor %}
+            {% else %}
+                <p class="leading-relaxed mb-0 text-sm">No orders yet. They'll show up here as soon as parents check out.</p>
+            {% endif %}
+        {% endcomponent %}
+    </div>
+{% endblock %}

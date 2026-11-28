@@ -617,3 +617,40 @@ class StripeBillingTests(APITestCase):
     def test_pay_without_stripe_key_is_a_clear_503(self):
         order_id = self.place_order()
         self.assertEqual(self.client.post(f"{ORDERS_URL}{order_id}/pay/").status_code, 503)
+
+
+class KitchenAdminTests(APITestCase):
+    """The themed admin pages load, and bulk status actions are validated and audited."""
+
+    def setUp(self):
+        from django.test import Client
+
+        self.staff = User.objects.create_superuser(email="becca@example.test", password="test-pass-123")
+        self.customer = User.objects.create_user(email="parent@example.test", password="test-pass-123")
+        self.client.force_authenticate(self.customer)
+        self.order_id = self.client.post(
+            ORDERS_URL, {"items": [{"meal_id": 1, "quantity": 2}], "delivery": DELIVERY}, format="json"
+        ).data["id"]
+        self.browser = Client()
+        self.browser.force_login(self.staff)
+
+    def test_dashboard_orders_and_customers_pages_load(self):
+        home = self.browser.get(reverse("admin:index"))
+        self.assertEqual(home.status_code, 200)
+        self.assertContains(home, "Awaiting confirmation")
+        self.assertContains(home, f"Order #{self.order_id}")
+        self.assertEqual(self.browser.get(reverse("admin:accounts_order_changelist")).status_code, 200)
+        self.assertEqual(self.browser.get(reverse("admin:accounts_order_change", args=[self.order_id])).status_code, 200)
+        self.assertEqual(self.browser.get(reverse("admin:accounts_user_changelist")).status_code, 200)
+
+    def test_bulk_confirm_is_audited_and_invalid_moves_are_skipped(self):
+        url = reverse("admin:accounts_order_changelist")
+        self.browser.post(url, {"action": "confirm_orders", "_selected_action": [self.order_id]})
+        order = Order.objects.get(pk=self.order_id)
+        self.assertEqual(order.status, "confirmed")
+        event = order.events.get(event_type="status_changed")
+        self.assertEqual((event.from_status, event.to_status, event.actor), ("pending", "confirmed", self.staff))
+
+        # Confirmed -> delivered skips "out for delivery", so it's refused.
+        self.browser.post(url, {"action": "mark_delivered", "_selected_action": [self.order_id]})
+        self.assertEqual(Order.objects.get(pk=self.order_id).status, "confirmed")
