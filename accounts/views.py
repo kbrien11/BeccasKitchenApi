@@ -11,6 +11,12 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import ensure_csrf_cookie
 
+import logging
+
+import stripe
+from django.views.decorators.csrf import csrf_exempt
+
+from . import billing
 from .throttles import LoginEmailThrottle
 from .auth_cookies import clear_auth_cookie, issue_token, set_auth_cookie
 
@@ -27,7 +33,7 @@ from .serializers import (
 )
 from .models import MealTasting
 from .allergens import ALLERGENS
-from .models import Favorite, Order
+from .models import Favorite, Order, User
 from .orders import OrderError, balance_for, change_status, place_order
 
 
@@ -125,23 +131,29 @@ class SubscriptionPlanView(APIView):
     permission_classes = [IsAuthenticated]
 
     def patch(self, request):
-        serializer = SubscriptionPlanSerializer(
-            request.user,
-            data=request.data
-        )
+        """Switch to the free plan (ends any Stripe subscription).
 
-        if serializer.is_valid():
-            user = serializer.save()
+        Paid plans need payment, so they go through POST /me/billing/plan-checkout/.
+        """
+        serializer = SubscriptionPlanSerializer(request.user, data=request.data)
+        serializer.is_valid(raise_exception=True)
 
-            return Response({
-                "message": "Subscription plan updated.",
-                "user": UserSerializer(user).data
-            }, status=status.HTTP_200_OK)
+        if serializer.validated_data["subscription_plan"] != User.SubscriptionPlan.FREE:
+            return Response(
+                {"detail": "Paid plans are started through checkout.", "checkout": "/api/auth/me/billing/plan-checkout/"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        return Response(
-            serializer.errors,
-            status=status.HTTP_400_BAD_REQUEST
-        )
+        try:
+            user = billing.cancel_subscription(request.user)
+        except stripe.StripeError:
+            logger.exception("Couldn't cancel subscription for user %s", request.user.pk)
+            return Response({"detail": "We couldn't stop your subscription. Please try again."}, status=status.HTTP_502_BAD_GATEWAY)
+
+        return Response({
+            "message": "Subscription plan updated.",
+            "user": UserSerializer(user).data
+        }, status=status.HTTP_200_OK)
 
 
 class FavoriteListView(APIView):
@@ -239,6 +251,12 @@ class OrderCancelView(APIView):
         if order.status != Order.Status.PENDING:
             return Response(
                 {"detail": "This order can no longer be cancelled."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if order.payment_status == Order.PaymentStatus.PAID:
+            # Card refunds are done by hand in Stripe for now.
+            return Response(
+                {"detail": "This order is already paid. Please contact us and we'll cancel and refund it."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -358,3 +376,92 @@ class TastingListView(APIView):
     def get(self, request):
         tastings = MealTasting.objects.filter(child__user=request.user)
         return Response({"tastings": MealTastingSerializer(tastings, many=True).data})
+
+
+logger = logging.getLogger(__name__)
+
+
+def _billing_error_response(error):
+    if isinstance(error, billing.BillingNotConfigured):
+        return Response({"detail": "Card payments aren't set up yet."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+    if isinstance(error, billing.BillingError):
+        return Response({"detail": str(error)}, status=status.HTTP_400_BAD_REQUEST)
+    logger.exception("Stripe request failed")
+    return Response({"detail": "We couldn't reach our payment provider. Please try again."}, status=status.HTTP_502_BAD_GATEWAY)
+
+
+class OrderPayView(APIView):
+    """POST: start paying for one of the user's unpaid orders. Returns {url} for Stripe Checkout."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, order_id):
+        order = _orders_for(request.user).filter(pk=order_id).first()
+        if order is None:
+            return Response({"detail": "Order not found."}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            return Response({"url": billing.order_checkout_url(order, request)})
+        except (billing.BillingError, stripe.StripeError) as error:
+            return _billing_error_response(error)
+
+
+class PlanCheckoutView(APIView):
+    """POST {plan}: move to a paid weekly plan.
+
+    Returns {url} to pay on Stripe Checkout, or {user} when an existing subscription was switched.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        try:
+            result = billing.start_plan_change(request.user, request.data.get("plan"), request)
+        except (billing.BillingError, stripe.StripeError) as error:
+            return _billing_error_response(error)
+        if "user" in result:
+            return Response({"user": UserSerializer(result["user"]).data})
+        return Response({"url": result["url"]})
+
+
+class CheckoutConfirmView(APIView):
+    """POST {session_id}: after returning from Stripe, record the payment if it went through.
+
+    The webhook does the same thing; this makes it show up instantly (and work locally without one).
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        session_id = request.data.get("session_id")
+        if not isinstance(session_id, str) or not session_id.startswith("cs_"):
+            return Response({"detail": "Missing checkout session."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            session = billing.retrieve_session(session_id)
+        except (billing.BillingError, stripe.StripeError) as error:
+            return _billing_error_response(error)
+
+        # Only the customer who paid can confirm their own session.
+        if (session.get("metadata") or {}).get("user_id") != str(request.user.pk):
+            return Response({"detail": "Checkout session not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        billing.fulfill_checkout_session(session)
+        request.user.refresh_from_db()
+        paid = session.get("payment_status") == "paid" or session.get("status") == "complete"
+        return Response({"paid": paid, "user": UserSerializer(request.user).data})
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class StripeWebhookView(APIView):
+    """Stripe calls this with payment events. Authenticated by Stripe's signature, not a login."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        try:
+            event_type = billing.handle_webhook(request.body, request.headers.get("Stripe-Signature", ""))
+        except billing.BillingNotConfigured:
+            return Response({"detail": "Webhook not configured."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        except (ValueError, stripe.SignatureVerificationError):
+            return Response({"detail": "Invalid signature."}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({"received": event_type})

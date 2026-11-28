@@ -220,3 +220,8 @@ REST_FRAMEWORK = {
         "register": "20/hour",     # per IP
     },
 }
+# --- Stripe -------------------------------------------------------------------
+# Test keys (sk_test_...) while testing. Payments are disabled when the key is unset.
+STRIPE_SECRET_KEY = config("STRIPE_SECRET_KEY", default="")
+# Signing secret for the webhook endpoint (whsec_...), from the Stripe dashboard or `stripe listen`.
+STRIPE_WEBHOOK_SECRET = config("STRIPE_WEBHOOK_SECRET", default="")

@@ -20,6 +20,10 @@ from .views import (
     ChildTastingListView,
     ChildTastingDetailView,
     TastingListView,
+    OrderPayView,
+    PlanCheckoutView,
+    CheckoutConfirmView,
+    StripeWebhookView,
 )
 
 urlpatterns = [
@@ -46,7 +50,11 @@ urlpatterns = [
         OrderCancelView.as_view(),
         name="order-cancel"
     ),
+    path("me/orders/<int:order_id>/pay/", OrderPayView.as_view(), name="order-pay"),
     path("me/balance/", BalanceView.as_view(), name="balance"),
+    path("me/billing/plan-checkout/", PlanCheckoutView.as_view(), name="plan-checkout"),
+    path("me/billing/confirm/", CheckoutConfirmView.as_view(), name="checkout-confirm"),
+    path("billing/webhook/", StripeWebhookView.as_view(), name="stripe-webhook"),
     path("me/children/", ChildListView.as_view(), name="child-list"),
     path("me/children/<int:child_id>/", ChildDetailView.as_view(), name="child-detail"),
     path("allergens/", AllergenListView.as_view(), name="allergens"),

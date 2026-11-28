@@ -56,6 +56,9 @@ class User(AbstractUser):
         choices=SubscriptionPlan.choices,
         default=SubscriptionPlan.FREE,
     )
+    # Stripe billing (test or live, depending on STRIPE_SECRET_KEY).
+    stripe_customer_id = models.CharField(max_length=255, blank=True)
+    stripe_subscription_id = models.CharField(max_length=255, blank=True)
 
     USERNAME_FIELD = "email"
     REQUIRED_FIELDS = []
@@ -145,6 +148,9 @@ class Order(models.Model):
         default=PaymentStatus.UNPAID,
     )
     paid_at = models.DateTimeField(null=True, blank=True)
+    # The Stripe Checkout session that paid for this order, if paid by card.
+    stripe_checkout_session_id = models.CharField(max_length=255, blank=True)
+    stripe_payment_intent_id = models.CharField(max_length=255, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
