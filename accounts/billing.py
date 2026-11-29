@@ -13,6 +13,7 @@ from django.conf import settings
 from django.db import transaction
 
 from .models import Order, User
+from . import notifications
 from .orders import OrderError, mark_paid
 
 logger = logging.getLogger(__name__)
@@ -165,6 +166,7 @@ def start_plan_change(user, plan, request):
             )
             user.subscription_plan = plan
             user.save(update_fields=["subscription_plan"])
+            notifications.subscription_started(user, f"{PLANS[plan]['name']} (switched plans)")
             return {"user": user}
 
     origin = frontend_origin(request)
@@ -189,9 +191,12 @@ def cancel_subscription(user):
             stripe.Subscription.cancel(user.stripe_subscription_id, api_key=_key())
         except stripe.InvalidRequestError:
             logger.warning("Subscription %s was already gone in Stripe", user.stripe_subscription_id)
+    ended_plan = PLANS.get(user.subscription_plan)
     user.stripe_subscription_id = ""
     user.subscription_plan = User.SubscriptionPlan.FREE
     user.save(update_fields=["stripe_subscription_id", "subscription_plan"])
+    if ended_plan:
+        notifications.subscription_ended(user, ended_plan["name"])
     return user
 
 
@@ -222,7 +227,10 @@ def fulfill_checkout_session(session):
         if session.get("customer") and not order.user.stripe_customer_id:
             User.objects.filter(pk=order.user_id).update(stripe_customer_id=session["customer"])
         try:
-            return mark_paid(order, note=f"Paid by card via Stripe ({session['id']})")
+            order = mark_paid(order, note=f"Paid by card via Stripe ({session['id']})")
+            if getattr(order, "just_paid", False):  # Not when the webhook and the return page both report it.
+                notifications.new_order_paid(order)
+            return order
         except OrderError:
             # Paid for an order that was cancelled meanwhile: needs a refund by hand.
             logger.error("Order %s was paid in Stripe after being cancelled; refund it", order.pk)
@@ -246,10 +254,13 @@ def fulfill_checkout_session(session):
             except stripe.InvalidRequestError:
                 pass
 
+        is_new = subscription_id != old_subscription
         user.stripe_customer_id = session.get("customer") or user.stripe_customer_id
         user.stripe_subscription_id = subscription_id
         user.subscription_plan = plan
         user.save(update_fields=["stripe_customer_id", "stripe_subscription_id", "subscription_plan"])
+        if is_new:
+            notifications.subscription_started(user, PLANS[plan]["name"])
         return user
 
     return None
@@ -261,6 +272,9 @@ def handle_subscription_change(subscription):
     if user is None:
         return None
     if subscription.get("status") in ENDED_STATUSES:
+        ended_plan = PLANS.get(user.subscription_plan)
+        if ended_plan:
+            notifications.subscription_ended(user, ended_plan["name"])
         user.stripe_subscription_id = ""
         user.subscription_plan = User.SubscriptionPlan.FREE
         user.save(update_fields=["stripe_subscription_id", "subscription_plan"])
