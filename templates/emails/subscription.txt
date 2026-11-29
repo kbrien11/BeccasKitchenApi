@@ -1,0 +1,9 @@
+{% autoescape off %}{% if started %}{{ user.first_name|default:user.email }} just subscribed to {{ plan_name }}. Their weekly box starts now.{% else %}{{ user.first_name|default:user.email }}'s {{ plan_name }} subscription has ended. They're back on pick & choose, so no more weekly boxes.{% endif %}
+
+Customer: {{ user.first_name }} {{ user.last_name }} <{{ user.email }}>
+{% if children %}
+LITTLE ONES
+{% for child in children %}- {{ child.name }}{% if child.allergens %}: allergic to {{ child.allergens }}{% endif %}{% if child.notes %} ({{ child.notes }}){% endif %}
+{% endfor %}{% endif %}
+Customer in admin: {{ admin_url }}
+{% endautoescape %}

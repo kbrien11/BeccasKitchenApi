@@ -154,6 +154,7 @@ def mark_paid(order, actor=None, request=None, note=""):
 
     order.payment_status = Order.PaymentStatus.PAID
     order.paid_at = timezone.now()
+    order.just_paid = True  # Set only on the call that actually recorded the payment.
     order.save(update_fields=["payment_status", "paid_at", "updated_at"])
 
     _record(

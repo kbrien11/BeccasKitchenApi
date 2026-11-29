@@ -304,3 +304,27 @@ UNFOLD = {
         ],
     },
 }
+
+# --- Email (Gmail) ------------------------------------------------------------------
+# New-order alerts to the kitchen. Uses a Gmail account with an app password
+# (Google account -> Security -> 2-Step Verification -> App passwords).
+# Nothing is sent until GMAIL_ADDRESS and GMAIL_APP_PASSWORD are set; locally, emails
+# are printed to the console instead.
+GMAIL_ADDRESS = config("GMAIL_ADDRESS", default="")
+GMAIL_APP_PASSWORD = config("GMAIL_APP_PASSWORD", default="").replace(" ", "")  # Google shows it in groups of 4.
+if GMAIL_ADDRESS and GMAIL_APP_PASSWORD:
+    EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+    EMAIL_HOST = "smtp.gmail.com"
+    EMAIL_PORT = 587
+    EMAIL_USE_TLS = True
+    EMAIL_HOST_USER = GMAIL_ADDRESS
+    EMAIL_HOST_PASSWORD = GMAIL_APP_PASSWORD
+elif DEBUG:
+    EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
+EMAIL_TIMEOUT = 10  # seconds; never hold up a payment for long
+DEFAULT_FROM_EMAIL = f"Becca's Kitchen <{GMAIL_ADDRESS or 'orders@localhost'}>"
+# Who gets new-order and subscription alerts, e.g. "becca@gmail.com,keith@gmail.com".
+# Defaults to the Gmail account itself.
+ORDER_ALERT_EMAILS = env_list("ORDER_ALERT_EMAILS") or ([GMAIL_ADDRESS] if GMAIL_ADDRESS else [])
+# Public address of this API, for the "Open in admin" links in alerts.
+API_PUBLIC_URL = config("API_PUBLIC_URL", default="http://127.0.0.1:8000" if DEBUG else "https://beccaskitchenapi.onrender.com").rstrip("/")

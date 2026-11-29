@@ -1,0 +1,54 @@
+<!doctype html>
+<html>
+<body style="margin:0;padding:24px 12px;background:#f6f4ee;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#2f3a2c;">
+  <div style="max-width:560px;margin:0 auto;background:#fffefa;border:1px solid #e8e9df;border-radius:16px;overflow:hidden;">
+    <div style="background:#4f6d49;color:#fff;padding:18px 24px;">
+      <div style="font-size:13px;opacity:.85;">becca's kitchen</div>
+      <div style="font-size:22px;font-weight:700;margin-top:4px;">New order #{{ order.pk }} · ${{ order.total }}</div>
+      <div style="font-size:14px;opacity:.9;margin-top:2px;">Paid by card · waiting for you to confirm</div>
+    </div>
+
+    <div style="padding:20px 24px;">
+      {% if warnings %}
+      <div style="background:#fdecea;border:1px solid #f3c2bd;border-radius:10px;padding:12px 14px;margin-bottom:18px;color:#8a2c22;">
+        <b>⚠ Allergy check</b>
+        <ul style="margin:6px 0 0;padding-left:18px;">{% for warning in warnings %}<li>{{ warning }}</li>{% endfor %}</ul>
+      </div>
+      {% endif %}
+
+      <h3 style="margin:0 0 8px;font-size:15px;">What's inside · {{ meals }} meal{{ meals|pluralize }}</h3>
+      <table style="width:100%;border-collapse:collapse;font-size:14px;">
+        {% for item in items %}
+        <tr>
+          <td style="padding:6px 0;border-bottom:1px solid #eeeee6;"><b>{{ item.quantity }} ×</b> {{ item.name }}</td>
+          <td style="padding:6px 0;border-bottom:1px solid #eeeee6;text-align:right;">${{ item.line_total }}</td>
+        </tr>
+        {% endfor %}
+        <tr><td style="padding:6px 0;color:#6b6f60;">Delivery</td><td style="padding:6px 0;text-align:right;color:#6b6f60;">{% if order.delivery_fee %}${{ order.delivery_fee }}{% else %}Free{% endif %}</td></tr>
+        <tr><td style="padding:6px 0;font-weight:700;">Total (paid)</td><td style="padding:6px 0;text-align:right;font-weight:700;">${{ order.total }}</td></tr>
+      </table>
+
+      <h3 style="margin:20px 0 6px;font-size:15px;">Deliver to</h3>
+      <p style="margin:0;font-size:14px;line-height:1.55;">
+        {{ order.first_name }} {{ order.last_name }}<br>
+        {{ order.address }}{% if order.apartment %}, {{ order.apartment }}{% endif %}<br>
+        {{ order.city }}, {{ order.state }} {{ order.zip_code }}<br>
+        <span style="color:#6b6f60;">{{ order.phone }} · {{ order.email }}</span>
+        {% if order.delivery_instructions %}<br><i>“{{ order.delivery_instructions }}”</i>{% endif %}
+      </p>
+
+      {% if children %}
+      <h3 style="margin:20px 0 6px;font-size:15px;">Little ones on this account</h3>
+      <ul style="margin:0;padding-left:18px;font-size:14px;line-height:1.55;">
+        {% for child in children %}<li>{{ child.name }}{% if child.allergens %}: <b>allergic to {{ child.allergens }}</b>{% endif %}{% if child.notes %} <span style="color:#6b6f60;">({{ child.notes }})</span>{% endif %}</li>{% endfor %}
+      </ul>
+      {% endif %}
+
+      <div style="margin-top:24px;">
+        <a href="{{ admin_url }}" style="display:inline-block;background:#4f6d49;color:#fff;text-decoration:none;padding:12px 20px;border-radius:10px;font-weight:600;">Open &amp; confirm order</a>
+      </div>
+      <p style="margin:14px 0 0;font-size:13px;"><a href="{{ orders_url }}" style="color:#4f6d49;">See all orders awaiting confirmation</a></p>
+    </div>
+  </div>
+</body>
+</html>

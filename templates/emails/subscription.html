@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+<body style="margin:0;padding:24px 12px;background:#f6f4ee;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#2f3a2c;">
+  <div style="max-width:560px;margin:0 auto;background:#fffefa;border:1px solid #e8e9df;border-radius:16px;overflow:hidden;">
+    <div style="background:{% if started %}#4f6d49{% else %}#8a7b62{% endif %};color:#fff;padding:18px 24px;">
+      <div style="font-size:13px;opacity:.85;">becca's kitchen</div>
+      <div style="font-size:22px;font-weight:700;margin-top:4px;">{% if started %}New subscriber 🎉{% else %}Subscription ended{% endif %}</div>
+      <div style="font-size:14px;opacity:.9;margin-top:2px;">{{ plan_name }}</div>
+    </div>
+    <div style="padding:20px 24px;font-size:14px;line-height:1.55;">
+      <p style="margin:0 0 12px;">
+        {% if started %}<b>{{ user.first_name|default:user.email }}</b> just subscribed to <b>{{ plan_name }}</b>. Their weekly box starts now.
+        {% else %}<b>{{ user.first_name|default:user.email }}</b>'s <b>{{ plan_name }}</b> subscription has ended. They're back on pick &amp; choose, so no more weekly boxes.{% endif %}
+      </p>
+      <p style="margin:0;color:#6b6f60;">{{ user.first_name }} {{ user.last_name }} · {{ user.email }}</p>
+      {% if children %}
+      <h3 style="margin:18px 0 6px;font-size:15px;">Little ones</h3>
+      <ul style="margin:0;padding-left:18px;">
+        {% for child in children %}<li>{{ child.name }}{% if child.allergens %}: <b>allergic to {{ child.allergens }}</b>{% endif %}{% if child.notes %} <span style="color:#6b6f60;">({{ child.notes }})</span>{% endif %}</li>{% endfor %}
+      </ul>
+      {% endif %}
+      <div style="margin-top:22px;">
+        <a href="{{ admin_url }}" style="display:inline-block;background:#4f6d49;color:#fff;text-decoration:none;padding:12px 20px;border-radius:10px;font-weight:600;">View customer</a>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

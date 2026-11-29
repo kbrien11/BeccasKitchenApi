@@ -654,3 +654,74 @@ class KitchenAdminTests(APITestCase):
         # Confirmed -> delivered skips "out for delivery", so it's refused.
         self.browser.post(url, {"action": "mark_delivered", "_selected_action": [self.order_id]})
         self.assertEqual(Order.objects.get(pk=self.order_id).status, "confirmed")
+
+
+@override_settings(
+    STRIPE_SECRET_KEY="sk_test_fake", STRIPE_WEBHOOK_SECRET="whsec_fake",
+    ORDER_ALERT_EMAILS=["becca@example.test"], API_PUBLIC_URL="https://api.example.test",
+)
+class KitchenEmailAlertTests(APITestCase):
+    def setUp(self):
+        from .models import Child
+
+        self.user = User.objects.create_user(email="parent@example.test", password="test-pass-123", first_name="Nora")
+        Child.objects.create(user=self.user, name="Ava", allergens=["milk"])
+        self.client.force_authenticate(self.user)
+
+    def paid_session(self, order_id):
+        return stripe_obj({
+            "id": "cs_test_1", "payment_status": "paid", "status": "complete", "payment_intent": "pi_1",
+            "metadata": {"kind": "order", "order_id": str(order_id), "user_id": str(self.user.pk)},
+        })
+
+    @mock.patch("accounts.billing.stripe.checkout.Session.retrieve")
+    def test_one_email_per_paid_order_with_allergy_check(self, retrieve):
+        from django.core import mail
+
+        # Apple Cinnamon Oats contains milk; Ava is allergic to milk.
+        order_id = self.client.post(ORDERS_URL, {"items": [{"meal_id": 3, "quantity": 2}], "delivery": DELIVERY}, format="json").data["id"]
+        retrieve.return_value = self.paid_session(order_id)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self.client.post("/api/auth/me/billing/confirm/", {"session_id": "cs_test_1"}, format="json")
+        with self.captureOnCommitCallbacks(execute=True):  # Webhook/return reporting it again: no second email.
+            self.client.post("/api/auth/me/billing/confirm/", {"session_id": "cs_test_1"}, format="json")
+
+        self.assertEqual(len(mail.outbox), 1)
+        email = mail.outbox[0]
+        self.assertEqual(email.to, ["becca@example.test"])
+        self.assertIn(f"New order #{order_id}", email.subject)
+        self.assertIn("allergy check", email.subject)
+        self.assertIn("Ava can't have Milk: Apple Cinnamon Oats", email.body)
+        self.assertIn(f"https://api.example.test/bk-staff/accounts/order/{order_id}/change/", email.body)
+        self.assertIn("Open &amp; confirm order", email.alternatives[0][0])
+
+    def test_subscription_start_and_end_emails(self):
+        from django.core import mail
+
+        event = stripe_obj({"type": "checkout.session.completed", "data": {"object": {
+            "id": "cs_sub", "status": "complete", "customer": "cus_1", "subscription": "sub_1",
+            "metadata": {"kind": "subscription", "user_id": str(self.user.pk), "plan": "premium"},
+        }}})
+        ended = stripe_obj({"type": "customer.subscription.deleted", "data": {"object": {"id": "sub_1", "status": "canceled"}}})
+        for stripe_event in (event, event, ended):  # Stripe may deliver the same event twice.
+            with mock.patch("accounts.billing.stripe.Webhook.construct_event", return_value=stripe_event):
+                with self.captureOnCommitCallbacks(execute=True):
+                    self.client.generic("POST", "/api/auth/billing/webhook/", b"{}", HTTP_STRIPE_SIGNATURE="t=1,v1=x")
+
+        self.assertEqual([m.subject.split(":")[0] for m in mail.outbox], ["New subscriber", "Subscription ended"])
+        self.assertIn("Premium weekly box", mail.outbox[0].subject)
+        self.assertIn("Ava: allergic to Milk", mail.outbox[0].body)
+
+    @override_settings(ORDER_ALERT_EMAILS=[])
+    @mock.patch("accounts.billing.stripe.checkout.Session.retrieve")
+    def test_nothing_sent_until_an_address_is_configured(self, retrieve):
+        from django.core import mail
+
+        order_id = self.client.post(ORDERS_URL, {"items": [{"meal_id": 1, "quantity": 1}], "delivery": DELIVERY}, format="json").data["id"]
+        retrieve.return_value = self.paid_session(order_id)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post("/api/auth/me/billing/confirm/", {"session_id": "cs_test_1"}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(mail.outbox), 0)
+        self.assertEqual(Order.objects.get(pk=order_id).payment_status, "paid")
