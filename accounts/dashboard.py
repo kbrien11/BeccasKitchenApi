@@ -7,6 +7,7 @@ from django.db.models import Count, Sum
 from django.urls import reverse
 from django.utils import timezone
 
+from . import boxes
 from .models import Child, Order, User
 
 
@@ -103,6 +104,8 @@ def dashboard_callback(request, context):
                 "icon": "autorenew",
             },
         ],
+        "kitchen_week": boxes.kitchen_week(),
+        "boxes_url": reverse("admin:accounts_weeklybox_changelist"),
         "recent_orders": [
             {
                 "order": order,

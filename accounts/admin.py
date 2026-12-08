@@ -7,7 +7,9 @@ from unfold.decorators import display
 from unfold.forms import AdminPasswordChangeForm, UserChangeForm, UserCreationForm
 
 from .dashboard import PAYMENT_BADGES, STATUS_BADGES
-from .models import Child, Favorite, MealTasting, Order, OrderEvent, OrderItem, User
+from . import boxes
+from .menu import MENU
+from .models import BoxItem, Child, Favorite, MealTasting, Order, OrderEvent, OrderItem, User, WeeklyBox
 from .orders import DELIVERY_FIELDS, OrderError, change_status, mark_paid, record_field_changes
 
 
@@ -279,6 +281,63 @@ class ChildAdmin(ModelAdmin):
     list_display = ["name", "user", "allergens", "created_at"]
     search_fields = ["name", "user__email"]
     inlines = [MealTastingInline]
+
+
+# --- Weekly boxes -----------------------------------------------------------------
+
+class BoxItemInline(TabularInline):
+    model = BoxItem
+    extra = 0
+    fields = ["meal", "quantity", "picked_by"]
+    readonly_fields = ["meal"]
+
+    @display(description="Meal")
+    def meal(self, item):
+        return MENU.get(item.meal_id, {}).get("name", f"Meal {item.meal_id}")
+
+
+@admin.register(WeeklyBox)
+class WeeklyBoxAdmin(ModelAdmin):
+    list_display = ["customer", "week_start", "plan", "handoff", "filled", "state_badge"]
+    list_filter = ["week_start", "plan", "fulfillment", "skipped"]
+    search_fields = ["user__email", "user__first_name", "user__last_name"]
+    date_hierarchy = "week_start"
+    readonly_fields = ["user", "week_start", "skip_credit_id", "finalized_at", "created_at", "updated_at"]
+    fields = ["user", "week_start", "plan", "meals", "fulfillment", "skipped", "skip_credit_id", "finalized_at"]
+    inlines = [BoxItemInline]
+    actions = ["fill_with_picks"]
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related("user").prefetch_related("items")
+
+    @display(description="Customer", header=True)
+    def customer(self, box):
+        return [f"{box.user.first_name} {box.user.last_name}".strip() or box.user.email, box.user.email]
+
+    @display(description="Handoff", label={"Pickup": "info", "Delivery": "warning"})
+    def handoff(self, box):
+        return box.get_fulfillment_display()
+
+    @display(description="Meals")
+    def filled(self, box):
+        return f"{sum(item.quantity for item in box.items.all())} / {box.meals}"
+
+    @display(description="State", label={"Skipped": "danger", "Locked in": "success", "Open": "info"})
+    def state_badge(self, box):
+        if box.skipped:
+            return "Skipped"
+        return "Locked in" if boxes.is_locked(box.week_start) else "Open"
+
+    @admin.action(description="Fill empty slots with Becca's picks")
+    def fill_with_picks(self, request, queryset):
+        filled = 0
+        for box in queryset.filter(skipped=False):
+            boxes.fill_with_picks(box)
+            filled += 1
+        self.message_user(request, f"Filled {filled} box(es).")
+
+    def has_add_permission(self, request):
+        return False  # Boxes are started by subscribers from the app.
 
 
 # Header text on the admin home page (default: "Site administration").

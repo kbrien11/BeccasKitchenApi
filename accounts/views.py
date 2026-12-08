@@ -16,7 +16,7 @@ import logging
 import stripe
 from django.views.decorators.csrf import csrf_exempt
 
-from . import billing
+from . import billing, boxes
 from .throttles import LoginEmailThrottle
 from .auth_cookies import clear_auth_cookie, issue_token, set_auth_cookie
 
@@ -467,3 +467,83 @@ class StripeWebhookView(APIView):
         except (ValueError, stripe.SignatureVerificationError):
             return Response({"detail": "Invalid signature."}, status=status.HTTP_400_BAD_REQUEST)
         return Response({"received": event_type})
+
+
+
+# --- Weekly boxes --------------------------------------------------------------------
+
+
+def _week_param(value):
+    """A week's Monday from ?week=YYYY-MM-DD (or the body), defaulting to the upcoming box."""
+    from datetime import date
+
+    if not value:
+        return boxes.upcoming_week()
+    try:
+        return boxes.week_start_for(date.fromisoformat(str(value)))
+    except ValueError:
+        raise boxes.BoxError("Pick a valid week.")
+
+
+def _box_response(user, week, box):
+    return Response(boxes.serialize(user, week, box))
+
+
+def _box_error(error):
+    return Response({"detail": str(error)}, status=error.status)
+
+
+class WeeklyBoxView(APIView):
+    """GET ?week=YYYY-MM-DD: the subscriber's box for that week (default: the upcoming one)."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        try:
+            week = _week_param(request.query_params.get("week"))
+            return _box_response(request.user, week, boxes.box_for(request.user, week))
+        except boxes.BoxError as error:
+            return _box_error(error)
+
+
+class WeeklyBoxMealView(APIView):
+    """POST {week, meal_id, action: "add" | "remove"}: change one meal in the box."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        try:
+            week = _week_param(request.data.get("week"))
+            try:
+                meal_id = int(request.data.get("meal_id"))
+            except (TypeError, ValueError):
+                raise boxes.BoxError("Choose a meal.")
+            action = request.data.get("action")
+            if action == "add":
+                box = boxes.add_meal(request.user, week, meal_id)
+            elif action == "remove":
+                box = boxes.remove_meal(request.user, week, meal_id)
+            else:
+                raise boxes.BoxError("Unknown action.")
+            return _box_response(request.user, week, box)
+        except boxes.BoxError as error:
+            return _box_error(error)
+
+
+class WeeklyBoxSkipView(APIView):
+    """POST {week, skip: true|false}: skip a week (credited to the next charge) or undo it."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        try:
+            week = _week_param(request.data.get("week"))
+            skip = request.data.get("skip") in (True, "true", "1", 1)
+            try:
+                box = boxes.set_skipped(request.user, week, skip)
+            except (billing.BillingError, stripe.StripeError):
+                logger.exception("Couldn't update the skip credit for %s", request.user.pk)
+                raise boxes.BoxError("We couldn't update this week right now. Please try again.", status=502)
+            return _box_response(request.user, week, box)
+        except boxes.BoxError as error:
+            return _box_error(error)

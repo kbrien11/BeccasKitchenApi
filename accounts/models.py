@@ -291,3 +291,52 @@ class MealTasting(models.Model):
 
     def __str__(self):
         return f"{self.child.name} - meal {self.meal_id}: {self.reaction}"
+
+
+class WeeklyBox(models.Model):
+    """One subscriber's box for one week (pickup/delivery on that week's Thursday).
+
+    Created when the parent first opens it. Changes are allowed until the cutoff (see boxes.py);
+    after that any empty slots are filled with Becca's picks and the box is what gets cooked.
+    """
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="weekly_boxes")
+    week_start = models.DateField(help_text="Monday of the box's week.")
+    plan = models.CharField(max_length=20, choices=User.SubscriptionPlan.choices)
+    meals = models.PositiveSmallIntegerField(help_text="How many meals this box holds.")
+    fulfillment = models.CharField(max_length=10, choices=Order.Fulfillment.choices, default=Order.Fulfillment.PICKUP)
+    skipped = models.BooleanField(default=False)
+    # Stripe customer-balance credit given for a skipped week (so the next charge is lower).
+    skip_credit_id = models.CharField(max_length=255, blank=True)
+    finalized_at = models.DateTimeField(null=True, blank=True, help_text="When empty slots were filled and the box locked in.")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-week_start", "user_id"]
+        verbose_name = "weekly box"
+        verbose_name_plural = "weekly boxes"
+        constraints = [models.UniqueConstraint(fields=["user", "week_start"], name="one_box_per_user_per_week")]
+
+    def __str__(self):
+        return f"{self.user} · week of {self.week_start:%b %-d}"
+
+
+class BoxItem(models.Model):
+    class PickedBy(models.TextChoices):
+        PARENT = "parent", "Parent"
+        BECCA = "becca", "Becca's pick"
+
+    box = models.ForeignKey(WeeklyBox, on_delete=models.CASCADE, related_name="items")
+    meal_id = models.PositiveIntegerField()
+    quantity = models.PositiveSmallIntegerField(default=1)
+    picked_by = models.CharField(max_length=10, choices=PickedBy.choices)
+
+    class Meta:
+        ordering = ["meal_id"]
+        constraints = [
+            models.UniqueConstraint(fields=["box", "meal_id", "picked_by"], name="one_row_per_meal_and_picker"),
+        ]
+
+    def __str__(self):
+        return f"{self.quantity} x meal {self.meal_id} ({self.get_picked_by_display()})"

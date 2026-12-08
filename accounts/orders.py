@@ -64,7 +64,9 @@ def place_order(user, items, delivery, request=None, fulfillment=Order.Fulfillme
         raise OrderError("An order needs at least one item.")
 
     subtotal = sum((MENU[m]["price"] * q for m, q in quantities.items()), Decimal("0"))
-    if fulfillment == Order.Fulfillment.PICKUP or subtotal >= FREE_DELIVERY_MINIMUM:
+    # Weekly-delivery subscribers' extras come with their box, so there's no extra trip to charge for.
+    rides_with_box = user.subscription_plan != user.SubscriptionPlan.FREE and user.weekly_delivery
+    if fulfillment == Order.Fulfillment.PICKUP or subtotal >= FREE_DELIVERY_MINIMUM or rides_with_box:
         delivery_fee = Decimal("0.00")
     else:
         delivery_fee = DELIVERY_FEE

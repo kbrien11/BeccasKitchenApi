@@ -768,3 +768,144 @@ class KitchenEmailAlertTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(mail.outbox), 0)
         self.assertEqual(Order.objects.get(pk=order_id).payment_status, "paid")
+
+
+# --- Weekly boxes -----------------------------------------------------------------------
+
+from datetime import date, datetime  # noqa: E402
+from zoneinfo import ZoneInfo  # noqa: E402
+
+from . import boxes as boxes_module  # noqa: E402
+from .models import Child, WeeklyBox  # noqa: E402
+
+BOX_URL = "/api/auth/me/box/"
+ET = ZoneInfo("America/New_York")
+WEDNESDAY = datetime(2026, 12, 9, 12, 0, tzinfo=ET)   # this week (Dec 7) is locked; Dec 14 is open
+FRIDAY = datetime(2026, 12, 11, 12, 0, tzinfo=ET)     # upcoming box is Dec 14
+NEXT_MONDAY = datetime(2026, 12, 14, 9, 0, tzinfo=ET)  # Dec 14 box has just locked
+THIS_WEEK, NEXT_WEEK = "2026-12-07", "2026-12-14"
+
+
+class WeeklyBoxTests(APITestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(email="box@example.test", password="test-pass-123")
+        self.client.force_authenticate(self.user)
+        self.clock = mock.patch("accounts.boxes.now", return_value=WEDNESDAY)
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+
+    def on_plan(self, plan, delivery=False):
+        self.user.subscription_plan = plan
+        self.user.weekly_delivery = delivery
+        self.user.save()
+
+    def at(self, moment):
+        boxes_module.now.return_value = moment
+
+    def box(self, week=NEXT_WEEK):
+        return self.client.get(BOX_URL, {"week": week})
+
+    def meal(self, meal_id, action="add", week=NEXT_WEEK):
+        return self.client.post(f"{BOX_URL}meals/", {"week": week, "meal_id": meal_id, "action": action}, format="json")
+
+    def test_calendar(self):
+        self.assertEqual(boxes_module.upcoming_week(WEDNESDAY), date(2026, 12, 7))
+        self.assertEqual(boxes_module.upcoming_week(FRIDAY), date(2026, 12, 14))
+        self.assertTrue(boxes_module.is_locked(date(2026, 12, 7), WEDNESDAY))
+        self.assertFalse(boxes_module.is_locked(date(2026, 12, 14), WEDNESDAY))
+        self.assertTrue(boxes_module.is_locked(date(2026, 12, 14), NEXT_MONDAY))
+
+    def test_free_plan_has_no_box(self):
+        self.assertEqual(self.client.get(BOX_URL).status_code, 404)
+
+    def test_basic_box_is_prefilled_for_age_and_allergies(self):
+        self.on_plan("basic")
+        # 8 months at the Dec 17 pickup, allergic to milk: only the 6-month first foods are left.
+        Child.objects.create(user=self.user, name="Ava", birth_date=date(2026, 4, 10), allergens=["milk"])
+        data = self.box().data
+        self.assertEqual((data["chosen"], data["meals"], data["swaps_allowed"], data["swaps_used"]), (12, 12, 3, 0))
+        self.assertEqual({item["meal_id"] for item in data["items"]}, {1, 2})
+        self.assertTrue(all(item["picked_by"] == "becca" for item in data["items"]))
+        self.assertFalse(data["locked"])
+
+    def test_basic_swaps_replace_beccas_picks_up_to_the_limit(self):
+        self.on_plan("basic")
+        for _ in range(3):
+            data = self.meal(4).data
+        self.assertEqual((data["chosen"], data["swaps_used"]), (12, 3))
+        self.assertEqual(self.meal(5).status_code, 400)  # out of swaps
+
+        data = self.meal(4, "remove").data  # undo a swap: Becca's pick comes back
+        self.assertEqual((data["chosen"], data["swaps_used"]), (12, 2))
+        becca_meal = next(item["meal_id"] for item in data["items"] if item["picked_by"] == "becca")
+        self.assertEqual(self.meal(becca_meal, "remove").status_code, 400)  # swap it instead
+
+    def test_premium_parent_fills_the_box_and_the_rest_is_filled_at_cutoff(self):
+        self.on_plan("premium")
+        self.assertEqual(self.box().data["chosen"], 0)
+        for _ in range(5):
+            data = self.meal(6)
+        self.assertEqual(data.data["chosen"], 5)
+        self.assertEqual(self.meal(6, "remove").data["chosen"], 4)
+
+        self.at(NEXT_MONDAY)  # Dec 14 is now the upcoming, locked box
+        data = self.box(NEXT_WEEK).data
+        self.assertTrue(data["locked"])
+        self.assertEqual(data["chosen"], 20)
+        self.assertEqual(sum(i["quantity"] for i in data["items"] if i["picked_by"] == "parent"), 4)
+        self.assertEqual(self.meal(1).status_code, 400)  # locked in
+
+    def test_premium_box_has_a_size_limit(self):
+        self.on_plan("premium")
+        for _ in range(20):
+            self.assertEqual(self.meal(1).status_code, 200)
+        response = self.meal(2)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("full", response.data["detail"])
+
+    def test_no_box_for_a_week_that_closed_before_joining(self):
+        self.on_plan("basic")
+        data = self.box(THIS_WEEK).data
+        self.assertEqual((data["exists"], data["locked"]), (False, True))
+        self.assertEqual([w["week_start"] for w in data["weeks"]], [THIS_WEEK, NEXT_WEEK])
+        self.assertEqual(self.box("2027-01-04").status_code, 400)  # too far ahead
+
+    @override_settings(STRIPE_SECRET_KEY="sk_test_fake")
+    @mock.patch("accounts.billing.stripe.Customer.create_balance_transaction")
+    def test_skipping_credits_the_week_and_unskipping_takes_it_back(self, balance):
+        balance.return_value = stripe_obj({"id": "cbtxn_1"})
+        self.on_plan("basic", delivery=True)
+        self.user.stripe_customer_id = "cus_1"
+        self.user.save()
+
+        data = self.client.post(f"{BOX_URL}skip/", {"week": NEXT_WEEK, "skip": True}, format="json").data
+        self.assertEqual((data["skipped"], data["chosen"]), (True, 0))
+        self.assertEqual(balance.call_args.kwargs["amount"], -9200)  # $84 + $8 delivery
+        self.assertEqual(self.meal(1).status_code, 400)
+
+        data = self.client.post(f"{BOX_URL}skip/", {"week": NEXT_WEEK, "skip": False}, format="json").data
+        self.assertEqual((data["skipped"], data["chosen"]), (False, 12))
+        self.assertEqual(balance.call_args.kwargs["amount"], 9200)
+
+    def test_extras_ride_along_with_a_delivered_box(self):
+        self.on_plan("basic", delivery=True)
+        response = self.client.post(
+            ORDERS_URL, {"items": [{"meal_id": 1, "quantity": 1}], "delivery": DELIVERY, "fulfillment": "delivery"}, format="json"
+        )
+        self.assertEqual(response.data["delivery_fee"], "0.00")
+
+    def test_ending_the_plan_drops_open_boxes_only(self):
+        from .billing import cancel_subscription
+
+        self.on_plan("premium")
+        WeeklyBox.objects.create(user=self.user, week_start=date(2026, 12, 7), plan="premium", meals=20)  # locked
+        self.box()  # opens Dec 14
+        cancel_subscription(self.user)
+        self.assertEqual(list(WeeklyBox.objects.values_list("week_start", flat=True)), [date(2026, 12, 7)])
+
+    def test_kitchen_totals_for_the_upcoming_week(self):
+        self.on_plan("basic")
+        self.box()
+        self.at(NEXT_MONDAY)
+        week = boxes_module.kitchen_week()
+        self.assertEqual((week["boxes"], week["total_meals"], week["locked"]), (1, 12, True))

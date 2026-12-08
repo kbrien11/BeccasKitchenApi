@@ -37,6 +37,27 @@
             {% endfor %}
         </div>
 
+        {% with week=kitchen_week %}
+        {% component "unfold/components/card.html" with title="Weekly boxes" %}
+            <p class="leading-relaxed mb-3 text-sm">
+                Pickup &amp; delivery <b>{{ week.pickup_date|date:"l, M j" }}</b> ·
+                {{ week.boxes }} box{{ week.boxes|pluralize:"es" }} ({{ week.deliveries }} to deliver){% if week.skipped %} · {{ week.skipped }} skipped{% endif %} ·
+                {% if week.locked %}locked in{% else %}parents can still change them until Sunday 8pm{% endif %}
+            </p>
+            {% if week.meals %}
+                {% for name, count in week.meals %}
+                    <div class="flex flex-row items-center gap-4 py-2 {% if not forloop.last %}border-b border-base-200 dark:border-base-800{% endif %}">
+                        <span class="grow">{{ name }}</span>
+                        <span class="font-semibold text-font-important-light dark:text-font-important-dark">{{ count }}</span>
+                    </div>
+                {% endfor %}
+                <p class="leading-relaxed mt-3 mb-0 text-sm"><b>{{ week.total_meals }}</b> meals to cook for boxes{% if not week.locked %} so far{% endif %}. <a class="text-primary-600" href="{{ boxes_url }}?week_start={{ week.week_start|date:"Y-m-d" }}">See each box</a></p>
+            {% else %}
+                <p class="leading-relaxed mb-0 text-sm">No boxes for this week yet.</p>
+            {% endif %}
+        {% endcomponent %}
+        {% endwith %}
+
         {% component "unfold/components/card.html" with title="Latest orders" %}
             {% if recent_orders %}
                 {% for row in recent_orders %}

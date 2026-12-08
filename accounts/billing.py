@@ -211,6 +211,7 @@ def cancel_subscription(user):
     user.subscription_plan = User.SubscriptionPlan.FREE
     user.weekly_delivery = False
     user.save(update_fields=["stripe_subscription_id", "subscription_plan", "weekly_delivery"])
+    _drop_open_boxes(user)
     if ended_plan:
         notifications.subscription_ended(user, ended_plan["name"])
     return user
@@ -296,7 +297,50 @@ def handle_subscription_change(subscription):
         user.subscription_plan = User.SubscriptionPlan.FREE
         user.weekly_delivery = False
         user.save(update_fields=["stripe_subscription_id", "subscription_plan", "weekly_delivery"])
+        _drop_open_boxes(user)
     return user
+
+
+def _drop_open_boxes(user):
+    from . import boxes  # boxes imports this module
+
+    boxes.drop_open_boxes(user)
+
+
+def _skip_credit_amount(box):
+    return _cents(plan_weekly_price(box.plan, box.fulfillment == "delivery"))
+
+
+def credit_skipped_week(box):
+    """Credit a skipped week's price to the customer's Stripe balance (taken off their next charge).
+
+    Returns the balance transaction id, or "" when there's no Stripe customer to credit.
+    """
+    if not enabled() or not box.user.stripe_customer_id:
+        return ""
+    transaction_ = _plain(stripe.Customer.create_balance_transaction(
+        box.user.stripe_customer_id,
+        api_key=_key(),
+        amount=-_skip_credit_amount(box),
+        currency=CURRENCY,
+        description=f"Skipped the week of {box.week_start:%b %-d}",
+        metadata={"box_id": str(box.pk), "kind": "skip"},
+    ))
+    return transaction_["id"]
+
+
+def reverse_skip_credit(box):
+    """Un-skipping: take back the credit given for the week."""
+    if not enabled() or not box.user.stripe_customer_id:
+        return
+    stripe.Customer.create_balance_transaction(
+        box.user.stripe_customer_id,
+        api_key=_key(),
+        amount=_skip_credit_amount(box),
+        currency=CURRENCY,
+        description=f"Un-skipped the week of {box.week_start:%b %-d}",
+        metadata={"box_id": str(box.pk), "kind": "unskip"},
+    )
 
 
 def handle_webhook(payload, signature):
