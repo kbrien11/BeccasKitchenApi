@@ -72,10 +72,11 @@ class OrdersApiTests(APITestCase):
         self.assertEqual(response.status_code, 201)
         data = response.data
 
-        # 3 x 5.50 + 1 x 6.00 = 22.50, under $50 so $5 delivery.
-        self.assertEqual(data["subtotal"], "22.50")
-        self.assertEqual(data["delivery_fee"], "5.00")
-        self.assertEqual(data["total"], "27.50")
+        # 3 x 8.00 + 1 x 8.50 = 32.50, under $60 so $7 delivery.
+        self.assertEqual(data["subtotal"], "32.50")
+        self.assertEqual(data["delivery_fee"], "7.00")
+        self.assertEqual(data["total"], "39.50")
+        self.assertEqual(data["fulfillment"], "delivery")
         self.assertEqual({i["meal_id"]: i["quantity"] for i in data["items"]}, {1: 3, 3: 1})
 
         self.assertEqual(len(data["events"]), 1)
@@ -83,11 +84,32 @@ class OrdersApiTests(APITestCase):
         self.assertEqual(event["event_type"], "created")
         self.assertEqual(event["to_status"], "pending")
         self.assertEqual(event["actor"], "you")
-        self.assertEqual(event["changes"]["total"], "27.50")
+        self.assertEqual(event["changes"]["total"], "39.50")
 
     def test_free_delivery_over_minimum(self):
-        data = self.place([{"meal_id": 4, "quantity": 8}]).data  # $56
+        data = self.place([{"meal_id": 4, "quantity": 8}]).data  # $76
         self.assertEqual(data["delivery_fee"], "0.00")
+
+    def test_pickup_is_free_and_needs_no_address(self):
+        contact = {k: DELIVERY[k] for k in ("first_name", "last_name", "email", "phone")}
+        response = self.client.post(
+            ORDERS_URL,
+            {"items": [{"meal_id": 1, "quantity": 2}], "delivery": contact, "fulfillment": "pickup"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["fulfillment"], "pickup")
+        self.assertEqual((response.data["delivery_fee"], response.data["total"]), ("0.00", "16.00"))
+
+    def test_delivery_needs_an_address(self):
+        contact = {k: DELIVERY[k] for k in ("first_name", "last_name", "email", "phone")}
+        response = self.client.post(
+            ORDERS_URL,
+            {"items": [{"meal_id": 1, "quantity": 2}], "delivery": contact, "fulfillment": "delivery"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(set(response.data["delivery"]), {"address", "city", "state", "zip_code"})
 
     def test_rejects_unknown_meal_and_empty_order(self):
         self.assertEqual(self.place([{"meal_id": 999, "quantity": 1}]).status_code, 400)
@@ -155,7 +177,7 @@ class OrderAdminAuditTests(APITestCase):
 
         browser = Client()
         browser.force_login(staff)
-        form = {**DELIVERY, "status": "confirmed", "phone": "516-555-0199", "apartment": "", "delivery_instructions": ""}
+        form = {**DELIVERY, "fulfillment": "delivery", "status": "confirmed", "phone": "516-555-0199", "apartment": "", "delivery_instructions": ""}
         # Inline management forms for items and events (no changes to either).
         for prefix, count in [("items", 1), ("events", 1)]:
             form.update({
@@ -197,22 +219,22 @@ class BalanceTests(APITestCase):
         from .models import Order
         from .orders import change_status, mark_paid
 
-        a = self.place(1, 2)  # 11.00 + 5.00 = 16.00
-        b = self.place(3, 1)  # 6.00 + 5.00 = 11.00
-        c = self.place(4, 8)  # 56.00, free delivery
+        a = self.place(1, 2)  # 16.00 + 7.00 = 23.00
+        b = self.place(3, 1)  # 8.50 + 7.00 = 15.50
+        c = self.place(4, 8)  # 76.00, free delivery
 
         data = self.client.get("/api/auth/me/balance/").data
-        self.assertEqual((str(data["balance"]), data["unpaid_orders"]), ("83.00", 3))
+        self.assertEqual((str(data["balance"]), data["unpaid_orders"]), ("114.50", 3))
 
         change_status(b, Order.Status.CANCELLED)
         mark_paid(c)
         data = self.client.get("/api/auth/me/balance/").data
-        self.assertEqual((str(data["balance"]), data["unpaid_orders"]), ("16.00", 1))
+        self.assertEqual((str(data["balance"]), data["unpaid_orders"]), ("23.00", 1))
 
         listing = self.client.get(ORDERS_URL).data
-        self.assertEqual(str(listing["balance"]), "16.00")
+        self.assertEqual(str(listing["balance"]), "23.00")
         owed = {o["id"]: o["amount_owed"] for o in listing["orders"]}
-        self.assertEqual(owed, {a.pk: "16.00", b.pk: "0.00", c.pk: "0.00"})
+        self.assertEqual(owed, {a.pk: "23.00", b.pk: "0.00", c.pk: "0.00"})
 
     def test_mark_paid_is_audited_and_blocked_for_cancelled(self):
         from .models import Order
@@ -221,7 +243,7 @@ class BalanceTests(APITestCase):
         order = mark_paid(self.place(2, 1), note="Cash on delivery")
         event = order.events.last()
         self.assertEqual(event.event_type, "paid")
-        self.assertEqual(event.changes, {"payment_status": ["unpaid", "paid"], "amount": "10.50"})
+        self.assertEqual(event.changes, {"payment_status": ["unpaid", "paid"], "amount": "15.00"})
         self.assertIsNotNone(order.paid_at)
 
         cancelled = change_status(self.place(2, 1), Order.Status.CANCELLED)
@@ -533,7 +555,7 @@ class StripeBillingTests(APITestCase):
         kwargs = create.call_args.kwargs
         self.assertEqual(kwargs["mode"], "payment")
         amounts = [(li["price_data"]["unit_amount"], li["quantity"]) for li in kwargs["line_items"]]
-        self.assertEqual(amounts, [(550, 2), (500, 1)])  # 2 x $5.50 + $5 delivery
+        self.assertEqual(amounts, [(800, 2), (700, 1)])  # 2 x $8.00 + $7 delivery
         self.assertTrue(kwargs["success_url"].startswith(f"https://beccaskitchen.netlify.app/orders/{order_id}?checkout=success"))
         self.assertEqual(Order.objects.get(pk=order_id).stripe_checkout_session_id, "cs_test_123")
 
@@ -578,7 +600,7 @@ class StripeBillingTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         kwargs = create.call_args.kwargs
         self.assertEqual(kwargs["mode"], "subscription")
-        self.assertEqual(kwargs["line_items"][0]["price_data"]["unit_amount"], 4500)
+        self.assertEqual(kwargs["line_items"][0]["price_data"]["unit_amount"], 8400)
         self.assertEqual(kwargs["line_items"][0]["price_data"]["recurring"], {"interval": "week"})
 
         event = stripe_obj({"type": "checkout.session.completed", "data": {"object": {
@@ -598,6 +620,27 @@ class StripeBillingTests(APITestCase):
             self.client.generic("POST", "/api/auth/billing/webhook/", b"{}", HTTP_STRIPE_SIGNATURE="t=1,v1=x")
         self.user.refresh_from_db()
         self.assertEqual((self.user.subscription_plan, self.user.stripe_subscription_id), ("free", ""))
+
+    @mock.patch("accounts.billing.stripe.Product.retrieve")
+    @mock.patch("accounts.billing.stripe.checkout.Session.create")
+    def test_plan_with_delivery_adds_weekly_fee(self, create, product):
+        create.return_value = stripe_obj({"id": "cs_sub", "url": "https://checkout.stripe.com/c/pay/cs_sub"})
+        response = self.client.post("/api/auth/me/billing/plan-checkout/", {"plan": "premium", "delivery": True}, format="json")
+        self.assertEqual(response.status_code, 200)
+        kwargs = create.call_args.kwargs
+        self.assertEqual(kwargs["line_items"][0]["price_data"]["unit_amount"], 13700)  # $129 + $8
+        self.assertEqual(kwargs["line_items"][0]["price_data"]["product"], "bk_plan_premium_delivery")
+        self.assertEqual(kwargs["metadata"]["delivery"], "1")
+
+        event = stripe_obj({"type": "checkout.session.completed", "data": {"object": {
+            "id": "cs_sub", "status": "complete", "customer": "cus_9", "subscription": "sub_9",
+            "metadata": {"kind": "subscription", "user_id": str(self.user.pk), "plan": "premium", "delivery": "1"},
+        }}})
+        with mock.patch("accounts.billing.stripe.Webhook.construct_event", return_value=event):
+            self.client.generic("POST", "/api/auth/billing/webhook/", b"{}", HTTP_STRIPE_SIGNATURE="t=1,v1=x")
+        self.user.refresh_from_db()
+        self.assertEqual((self.user.subscription_plan, self.user.weekly_delivery), ("premium", True))
+        self.assertTrue(self.client.get("/api/auth/me/").data["user"]["weekly_delivery"])
 
     def test_webhook_rejects_bad_signature(self):
         response = self.client.generic("POST", "/api/auth/billing/webhook/", b"{}", HTTP_STRIPE_SIGNATURE="bogus")
@@ -725,3 +768,144 @@ class KitchenEmailAlertTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(mail.outbox), 0)
         self.assertEqual(Order.objects.get(pk=order_id).payment_status, "paid")
+
+
+# --- Weekly boxes -----------------------------------------------------------------------
+
+from datetime import date, datetime  # noqa: E402
+from zoneinfo import ZoneInfo  # noqa: E402
+
+from . import boxes as boxes_module  # noqa: E402
+from .models import Child, WeeklyBox  # noqa: E402
+
+BOX_URL = "/api/auth/me/box/"
+ET = ZoneInfo("America/New_York")
+WEDNESDAY = datetime(2026, 12, 9, 12, 0, tzinfo=ET)   # this week (Dec 7) is locked; Dec 14 is open
+FRIDAY = datetime(2026, 12, 11, 12, 0, tzinfo=ET)     # upcoming box is Dec 14
+NEXT_MONDAY = datetime(2026, 12, 14, 9, 0, tzinfo=ET)  # Dec 14 box has just locked
+THIS_WEEK, NEXT_WEEK = "2026-12-07", "2026-12-14"
+
+
+class WeeklyBoxTests(APITestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(email="box@example.test", password="test-pass-123")
+        self.client.force_authenticate(self.user)
+        self.clock = mock.patch("accounts.boxes.now", return_value=WEDNESDAY)
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+
+    def on_plan(self, plan, delivery=False):
+        self.user.subscription_plan = plan
+        self.user.weekly_delivery = delivery
+        self.user.save()
+
+    def at(self, moment):
+        boxes_module.now.return_value = moment
+
+    def box(self, week=NEXT_WEEK):
+        return self.client.get(BOX_URL, {"week": week})
+
+    def meal(self, meal_id, action="add", week=NEXT_WEEK):
+        return self.client.post(f"{BOX_URL}meals/", {"week": week, "meal_id": meal_id, "action": action}, format="json")
+
+    def test_calendar(self):
+        self.assertEqual(boxes_module.upcoming_week(WEDNESDAY), date(2026, 12, 7))
+        self.assertEqual(boxes_module.upcoming_week(FRIDAY), date(2026, 12, 14))
+        self.assertTrue(boxes_module.is_locked(date(2026, 12, 7), WEDNESDAY))
+        self.assertFalse(boxes_module.is_locked(date(2026, 12, 14), WEDNESDAY))
+        self.assertTrue(boxes_module.is_locked(date(2026, 12, 14), NEXT_MONDAY))
+
+    def test_free_plan_has_no_box(self):
+        self.assertEqual(self.client.get(BOX_URL).status_code, 404)
+
+    def test_basic_box_is_prefilled_for_age_and_allergies(self):
+        self.on_plan("basic")
+        # 8 months at the Dec 17 pickup, allergic to milk: only the 6-month first foods are left.
+        Child.objects.create(user=self.user, name="Ava", birth_date=date(2026, 4, 10), allergens=["milk"])
+        data = self.box().data
+        self.assertEqual((data["chosen"], data["meals"], data["swaps_allowed"], data["swaps_used"]), (12, 12, 3, 0))
+        self.assertEqual({item["meal_id"] for item in data["items"]}, {1, 2})
+        self.assertTrue(all(item["picked_by"] == "becca" for item in data["items"]))
+        self.assertFalse(data["locked"])
+
+    def test_basic_swaps_replace_beccas_picks_up_to_the_limit(self):
+        self.on_plan("basic")
+        for _ in range(3):
+            data = self.meal(4).data
+        self.assertEqual((data["chosen"], data["swaps_used"]), (12, 3))
+        self.assertEqual(self.meal(5).status_code, 400)  # out of swaps
+
+        data = self.meal(4, "remove").data  # undo a swap: Becca's pick comes back
+        self.assertEqual((data["chosen"], data["swaps_used"]), (12, 2))
+        becca_meal = next(item["meal_id"] for item in data["items"] if item["picked_by"] == "becca")
+        self.assertEqual(self.meal(becca_meal, "remove").status_code, 400)  # swap it instead
+
+    def test_premium_parent_fills_the_box_and_the_rest_is_filled_at_cutoff(self):
+        self.on_plan("premium")
+        self.assertEqual(self.box().data["chosen"], 0)
+        for _ in range(5):
+            data = self.meal(6)
+        self.assertEqual(data.data["chosen"], 5)
+        self.assertEqual(self.meal(6, "remove").data["chosen"], 4)
+
+        self.at(NEXT_MONDAY)  # Dec 14 is now the upcoming, locked box
+        data = self.box(NEXT_WEEK).data
+        self.assertTrue(data["locked"])
+        self.assertEqual(data["chosen"], 20)
+        self.assertEqual(sum(i["quantity"] for i in data["items"] if i["picked_by"] == "parent"), 4)
+        self.assertEqual(self.meal(1).status_code, 400)  # locked in
+
+    def test_premium_box_has_a_size_limit(self):
+        self.on_plan("premium")
+        for _ in range(20):
+            self.assertEqual(self.meal(1).status_code, 200)
+        response = self.meal(2)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("full", response.data["detail"])
+
+    def test_no_box_for_a_week_that_closed_before_joining(self):
+        self.on_plan("basic")
+        data = self.box(THIS_WEEK).data
+        self.assertEqual((data["exists"], data["locked"]), (False, True))
+        self.assertEqual([w["week_start"] for w in data["weeks"]], [THIS_WEEK, NEXT_WEEK])
+        self.assertEqual(self.box("2027-01-04").status_code, 400)  # too far ahead
+
+    @override_settings(STRIPE_SECRET_KEY="sk_test_fake")
+    @mock.patch("accounts.billing.stripe.Customer.create_balance_transaction")
+    def test_skipping_credits_the_week_and_unskipping_takes_it_back(self, balance):
+        balance.return_value = stripe_obj({"id": "cbtxn_1"})
+        self.on_plan("basic", delivery=True)
+        self.user.stripe_customer_id = "cus_1"
+        self.user.save()
+
+        data = self.client.post(f"{BOX_URL}skip/", {"week": NEXT_WEEK, "skip": True}, format="json").data
+        self.assertEqual((data["skipped"], data["chosen"]), (True, 0))
+        self.assertEqual(balance.call_args.kwargs["amount"], -9200)  # $84 + $8 delivery
+        self.assertEqual(self.meal(1).status_code, 400)
+
+        data = self.client.post(f"{BOX_URL}skip/", {"week": NEXT_WEEK, "skip": False}, format="json").data
+        self.assertEqual((data["skipped"], data["chosen"]), (False, 12))
+        self.assertEqual(balance.call_args.kwargs["amount"], 9200)
+
+    def test_extras_ride_along_with_a_delivered_box(self):
+        self.on_plan("basic", delivery=True)
+        response = self.client.post(
+            ORDERS_URL, {"items": [{"meal_id": 1, "quantity": 1}], "delivery": DELIVERY, "fulfillment": "delivery"}, format="json"
+        )
+        self.assertEqual(response.data["delivery_fee"], "0.00")
+
+    def test_ending_the_plan_drops_open_boxes_only(self):
+        from .billing import cancel_subscription
+
+        self.on_plan("premium")
+        WeeklyBox.objects.create(user=self.user, week_start=date(2026, 12, 7), plan="premium", meals=20)  # locked
+        self.box()  # opens Dec 14
+        cancel_subscription(self.user)
+        self.assertEqual(list(WeeklyBox.objects.values_list("week_start", flat=True)), [date(2026, 12, 7)])
+
+    def test_kitchen_totals_for_the_upcoming_week(self):
+        self.on_plan("basic")
+        self.box()
+        self.at(NEXT_MONDAY)
+        week = boxes_module.kitchen_week()
+        self.assertEqual((week["boxes"], week["total_meals"], week["locked"]), (1, 12, True))

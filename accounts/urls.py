@@ -24,6 +24,9 @@ from .views import (
     PlanCheckoutView,
     CheckoutConfirmView,
     StripeWebhookView,
+    WeeklyBoxView,
+    WeeklyBoxMealView,
+    WeeklyBoxSkipView,
 )
 
 urlpatterns = [
@@ -55,6 +58,9 @@ urlpatterns = [
     path("me/billing/plan-checkout/", PlanCheckoutView.as_view(), name="plan-checkout"),
     path("me/billing/confirm/", CheckoutConfirmView.as_view(), name="checkout-confirm"),
     path("billing/webhook/", StripeWebhookView.as_view(), name="stripe-webhook"),
+    path("me/box/", WeeklyBoxView.as_view(), name="weekly-box"),
+    path("me/box/meals/", WeeklyBoxMealView.as_view(), name="weekly-box-meals"),
+    path("me/box/skip/", WeeklyBoxSkipView.as_view(), name="weekly-box-skip"),
     path("me/children/", ChildListView.as_view(), name="child-list"),
     path("me/children/<int:child_id>/", ChildDetailView.as_view(), name="child-detail"),
     path("allergens/", AllergenListView.as_view(), name="allergens"),

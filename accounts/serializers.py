@@ -18,8 +18,9 @@ class UserSerializer(serializers.ModelSerializer):
             "first_name",
             "last_name",
             "subscription_plan",
+            "weekly_delivery",
         ]
-        read_only_fields = ["subscription_plan"]
+        read_only_fields = ["subscription_plan", "weekly_delivery"]
 
 
 class SubscriptionPlanSerializer(serializers.ModelSerializer):
@@ -119,17 +120,31 @@ class DeliverySerializer(serializers.Serializer):
     last_name = serializers.CharField(max_length=100)
     email = serializers.EmailField()
     phone = serializers.CharField(max_length=30)
-    address = serializers.CharField(max_length=255)
+    # The address is only needed for delivery (checked in OrderCreateSerializer).
+    address = serializers.CharField(max_length=255, required=False, allow_blank=True)
     apartment = serializers.CharField(max_length=100, required=False, allow_blank=True)
-    city = serializers.CharField(max_length=100)
-    state = serializers.CharField(max_length=50)
-    zip_code = serializers.CharField(max_length=20)
+    city = serializers.CharField(max_length=100, required=False, allow_blank=True)
+    state = serializers.CharField(max_length=50, required=False, allow_blank=True)
+    zip_code = serializers.CharField(max_length=20, required=False, allow_blank=True)
     delivery_instructions = serializers.CharField(max_length=500, required=False, allow_blank=True)
 
 
 class OrderCreateSerializer(serializers.Serializer):
     items = OrderItemInputSerializer(many=True, allow_empty=False)
     delivery = DeliverySerializer()
+    # Older app versions don't send this and always collected an address, so default to delivery.
+    fulfillment = serializers.ChoiceField(choices=Order.Fulfillment.choices, default=Order.Fulfillment.DELIVERY)
+
+    def validate(self, attrs):
+        if attrs["fulfillment"] == Order.Fulfillment.DELIVERY:
+            missing = {
+                field: ["Required for delivery."]
+                for field in ("address", "city", "state", "zip_code")
+                if not attrs["delivery"].get(field, "").strip()
+            }
+            if missing:
+                raise serializers.ValidationError({"delivery": missing})
+        return attrs
 
 
 class OrderItemSerializer(serializers.ModelSerializer):
@@ -168,6 +183,7 @@ class OrderSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "status",
+            "fulfillment",
             "first_name",
             "last_name",
             "email",

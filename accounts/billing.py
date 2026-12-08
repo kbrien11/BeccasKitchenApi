@@ -12,6 +12,7 @@ import stripe
 from django.conf import settings
 from django.db import transaction
 
+from .menu import PLAN_DELIVERY_FEE
 from .models import Order, User
 from . import notifications
 from .orders import OrderError, mark_paid
@@ -22,9 +23,18 @@ CURRENCY = "usd"
 
 # Weekly plan prices. Keep in sync with the UI's src/data/plans.ts.
 PLANS = {
-    User.SubscriptionPlan.BASIC: {"name": "Basic weekly box (10 containers)", "weekly_price": Decimal("45.00")},
-    User.SubscriptionPlan.PREMIUM: {"name": "Premium weekly box (15 containers)", "weekly_price": Decimal("65.00")},
+    User.SubscriptionPlan.BASIC: {"name": "Basic weekly box (12 meals)", "weekly_price": Decimal("84.00")},
+    User.SubscriptionPlan.PREMIUM: {"name": "Premium weekly box (20 meals)", "weekly_price": Decimal("129.00")},
 }
+
+
+def plan_name(plan, delivery=False):
+    name = PLANS[plan]["name"]
+    return f"{name} + weekly delivery" if delivery else f"{name}, pickup"
+
+
+def plan_weekly_price(plan, delivery=False):
+    return PLANS[plan]["weekly_price"] + (PLAN_DELIVERY_FEE if delivery else Decimal("0.00"))
 
 # Subscription statuses that mean the customer is no longer being billed.
 ENDED_STATUSES = {"canceled", "incomplete_expired", "unpaid"}
@@ -122,27 +132,31 @@ def order_checkout_url(order, request):
 
 # --- Weekly plans -------------------------------------------------------------
 
-def _plan_product(plan):
+def _plan_product(plan, delivery=False):
     """The Stripe product for a plan, created on first use (fixed ids, so it's found again later)."""
-    product_id = f"bk_plan_{plan}"
+    product_id = f"bk_plan_{plan}_delivery" if delivery else f"bk_plan_{plan}"
     try:
         stripe.Product.retrieve(product_id, api_key=_key())
     except stripe.InvalidRequestError:
-        stripe.Product.create(id=product_id, name=PLANS[plan]["name"], api_key=_key())
+        stripe.Product.create(id=product_id, name=plan_name(plan, delivery), api_key=_key())
     return product_id
 
 
-def _plan_price_data(plan):
+def _plan_price_data(plan, delivery=False):
     return {
         "currency": CURRENCY,
-        "product": _plan_product(plan),
-        "unit_amount": _cents(PLANS[plan]["weekly_price"]),
+        "product": _plan_product(plan, delivery),
+        "unit_amount": _cents(plan_weekly_price(plan, delivery)),
         "recurring": {"interval": "week"},
     }
 
 
-def start_plan_change(user, plan, request):
-    """Move a user onto a paid weekly plan.
+def _plan_metadata(user, plan, delivery):
+    return {"user_id": str(user.pk), "plan": plan, "delivery": "1" if delivery else "0"}
+
+
+def start_plan_change(user, plan, request, delivery=False):
+    """Move a user onto a paid weekly plan, picked up (default) or delivered for PLAN_DELIVERY_FEE more.
 
     Returns {"url": ...} when they need to pay on Stripe first, or {"user": user}
     when an existing subscription was switched to the new plan directly.
@@ -153,30 +167,31 @@ def start_plan_change(user, plan, request):
     if user.stripe_subscription_id:
         subscription = _plain(stripe.Subscription.retrieve(user.stripe_subscription_id, api_key=_key()))
         if subscription["status"] not in ENDED_STATUSES:
-            if user.subscription_plan == plan:
+            if user.subscription_plan == plan and user.weekly_delivery == delivery:
                 return {"user": user}
-            # Swap the plan on the existing subscription; Stripe prorates the difference.
+            # Swap the plan (or pickup/delivery) on the existing subscription; Stripe prorates the difference.
             item_id = subscription["items"]["data"][0]["id"]
             stripe.Subscription.modify(
                 user.stripe_subscription_id,
                 api_key=_key(),
-                items=[{"id": item_id, "price_data": _plan_price_data(plan)}],
-                metadata={"user_id": str(user.pk), "plan": plan},
+                items=[{"id": item_id, "price_data": _plan_price_data(plan, delivery)}],
+                metadata=_plan_metadata(user, plan, delivery),
                 proration_behavior="create_prorations",
             )
             user.subscription_plan = plan
-            user.save(update_fields=["subscription_plan"])
-            notifications.subscription_started(user, f"{PLANS[plan]['name']} (switched plans)")
+            user.weekly_delivery = delivery
+            user.save(update_fields=["subscription_plan", "weekly_delivery"])
+            notifications.subscription_started(user, f"{plan_name(plan, delivery)} (switched plans)")
             return {"user": user}
 
     origin = frontend_origin(request)
     session = _plain(stripe.checkout.Session.create(
         api_key=_key(),
         mode="subscription",
-        line_items=[{"quantity": 1, "price_data": _plan_price_data(plan)}],
+        line_items=[{"quantity": 1, "price_data": _plan_price_data(plan, delivery)}],
         client_reference_id=str(user.pk),
-        metadata={"kind": "subscription", "user_id": str(user.pk), "plan": plan},
-        subscription_data={"metadata": {"user_id": str(user.pk), "plan": plan}},
+        metadata={"kind": "subscription", **_plan_metadata(user, plan, delivery)},
+        subscription_data={"metadata": _plan_metadata(user, plan, delivery)},
         success_url=f"{origin}/plans?checkout=success&session_id={{CHECKOUT_SESSION_ID}}",
         cancel_url=f"{origin}/plans?checkout=cancelled",
         **_customer_kwargs(user),
@@ -194,7 +209,9 @@ def cancel_subscription(user):
     ended_plan = PLANS.get(user.subscription_plan)
     user.stripe_subscription_id = ""
     user.subscription_plan = User.SubscriptionPlan.FREE
-    user.save(update_fields=["stripe_subscription_id", "subscription_plan"])
+    user.weekly_delivery = False
+    user.save(update_fields=["stripe_subscription_id", "subscription_plan", "weekly_delivery"])
+    _drop_open_boxes(user)
     if ended_plan:
         notifications.subscription_ended(user, ended_plan["name"])
     return user
@@ -257,10 +274,12 @@ def fulfill_checkout_session(session):
         is_new = subscription_id != old_subscription
         user.stripe_customer_id = session.get("customer") or user.stripe_customer_id
         user.stripe_subscription_id = subscription_id
+        delivery = metadata.get("delivery") == "1"
         user.subscription_plan = plan
-        user.save(update_fields=["stripe_customer_id", "stripe_subscription_id", "subscription_plan"])
+        user.weekly_delivery = delivery
+        user.save(update_fields=["stripe_customer_id", "stripe_subscription_id", "subscription_plan", "weekly_delivery"])
         if is_new:
-            notifications.subscription_started(user, PLANS[plan]["name"])
+            notifications.subscription_started(user, plan_name(plan, delivery))
         return user
 
     return None
@@ -272,13 +291,56 @@ def handle_subscription_change(subscription):
     if user is None:
         return None
     if subscription.get("status") in ENDED_STATUSES:
-        ended_plan = PLANS.get(user.subscription_plan)
-        if ended_plan:
-            notifications.subscription_ended(user, ended_plan["name"])
+        if user.subscription_plan in PLANS:
+            notifications.subscription_ended(user, plan_name(user.subscription_plan, user.weekly_delivery))
         user.stripe_subscription_id = ""
         user.subscription_plan = User.SubscriptionPlan.FREE
-        user.save(update_fields=["stripe_subscription_id", "subscription_plan"])
+        user.weekly_delivery = False
+        user.save(update_fields=["stripe_subscription_id", "subscription_plan", "weekly_delivery"])
+        _drop_open_boxes(user)
     return user
+
+
+def _drop_open_boxes(user):
+    from . import boxes  # boxes imports this module
+
+    boxes.drop_open_boxes(user)
+
+
+def _skip_credit_amount(box):
+    return _cents(plan_weekly_price(box.plan, box.fulfillment == "delivery"))
+
+
+def credit_skipped_week(box):
+    """Credit a skipped week's price to the customer's Stripe balance (taken off their next charge).
+
+    Returns the balance transaction id, or "" when there's no Stripe customer to credit.
+    """
+    if not enabled() or not box.user.stripe_customer_id:
+        return ""
+    transaction_ = _plain(stripe.Customer.create_balance_transaction(
+        box.user.stripe_customer_id,
+        api_key=_key(),
+        amount=-_skip_credit_amount(box),
+        currency=CURRENCY,
+        description=f"Skipped the week of {box.week_start:%b %-d}",
+        metadata={"box_id": str(box.pk), "kind": "skip"},
+    ))
+    return transaction_["id"]
+
+
+def reverse_skip_credit(box):
+    """Un-skipping: take back the credit given for the week."""
+    if not enabled() or not box.user.stripe_customer_id:
+        return
+    stripe.Customer.create_balance_transaction(
+        box.user.stripe_customer_id,
+        api_key=_key(),
+        amount=_skip_credit_amount(box),
+        currency=CURRENCY,
+        description=f"Un-skipped the week of {box.week_start:%b %-d}",
+        metadata={"box_id": str(box.pk), "kind": "unskip"},
+    )
 
 
 def handle_webhook(payload, signature):

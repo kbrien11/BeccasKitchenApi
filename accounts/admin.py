@@ -7,7 +7,9 @@ from unfold.decorators import display
 from unfold.forms import AdminPasswordChangeForm, UserChangeForm, UserCreationForm
 
 from .dashboard import PAYMENT_BADGES, STATUS_BADGES
-from .models import Child, Favorite, MealTasting, Order, OrderEvent, OrderItem, User
+from . import boxes
+from .menu import MENU
+from .models import BoxItem, Child, Favorite, MealTasting, Order, OrderEvent, OrderItem, User, WeeklyBox
 from .orders import DELIVERY_FIELDS, OrderError, change_status, mark_paid, record_field_changes
 
 
@@ -44,9 +46,9 @@ class OrderEventInline(TabularInline):
 
 @admin.register(Order)
 class OrderAdmin(ModelAdmin):
-    list_display = ["order_number", "customer", "status_badge", "payment_badge", "meals", "total_display", "created_at"]
+    list_display = ["order_number", "customer", "status_badge", "payment_badge", "fulfillment_badge", "meals", "total_display", "created_at"]
     list_display_links = ["order_number", "customer"]
-    list_filter = ["status", "payment_status", "created_at"]
+    list_filter = ["status", "payment_status", "fulfillment", "created_at"]
     search_fields = ["id", "user__email", "first_name", "last_name", "address", "zip_code"]
     list_per_page = 50
     date_hierarchy = "created_at"
@@ -64,7 +66,8 @@ class OrderAdmin(ModelAdmin):
     ]
     fieldsets = [
         ("Order", {"fields": ["user", "status", "created_at", "updated_at"]}),
-        ("Delivery", {"fields": [
+        ("Pickup or delivery", {"fields": [
+            "fulfillment",
             ("first_name", "last_name"),
             ("email", "phone"),
             "address",
@@ -93,6 +96,10 @@ class OrderAdmin(ModelAdmin):
     def customer(self, order):
         # Header display: [title, subtitle].
         return [f"{order.first_name} {order.last_name}".strip() or order.user.email, order.user.email]
+
+    @display(description="Handoff", ordering="fulfillment", label={"Pickup": "info", "Delivery": "warning"})
+    def fulfillment_badge(self, order):
+        return order.get_fulfillment_display()
 
     @display(description="Status", ordering="status", label={key: badge[1] for key, badge in STATUS_BADGES.items()})
     def status_badge(self, order):
@@ -226,15 +233,15 @@ class UserAdmin(BaseUserAdmin, ModelAdmin):
     add_form = CustomerCreationForm
     change_password_form = AdminPasswordChangeForm
 
-    list_display = ["person", "plan_badge", "is_staff", "date_joined"]
-    list_filter = ["subscription_plan", "is_staff", "is_active", "date_joined"]
+    list_display = ["person", "plan_badge", "weekly_delivery", "is_staff", "date_joined"]
+    list_filter = ["subscription_plan", "weekly_delivery", "is_staff", "is_active", "date_joined"]
     search_fields = ["email", "first_name", "last_name"]
     ordering = ["-date_joined"]
     readonly_fields = ["stripe_customer_id", "stripe_subscription_id", "last_login", "date_joined"]
     fieldsets = [
         (None, {"fields": ["email", "password"]}),
         ("Family", {"fields": [("first_name", "last_name")]}),
-        ("Plan & billing", {"fields": ["subscription_plan", "stripe_customer_id", "stripe_subscription_id"]}),
+        ("Plan & billing", {"fields": ["subscription_plan", "weekly_delivery", "stripe_customer_id", "stripe_subscription_id"]}),
         ("Staff access", {"classes": ["collapse"], "fields": ["is_active", "is_staff", "is_superuser", "groups"]}),
         ("Dates", {"classes": ["collapse"], "fields": ["last_login", "date_joined"]}),
     ]
@@ -274,6 +281,63 @@ class ChildAdmin(ModelAdmin):
     list_display = ["name", "user", "allergens", "created_at"]
     search_fields = ["name", "user__email"]
     inlines = [MealTastingInline]
+
+
+# --- Weekly boxes -----------------------------------------------------------------
+
+class BoxItemInline(TabularInline):
+    model = BoxItem
+    extra = 0
+    fields = ["meal", "quantity", "picked_by"]
+    readonly_fields = ["meal"]
+
+    @display(description="Meal")
+    def meal(self, item):
+        return MENU.get(item.meal_id, {}).get("name", f"Meal {item.meal_id}")
+
+
+@admin.register(WeeklyBox)
+class WeeklyBoxAdmin(ModelAdmin):
+    list_display = ["customer", "week_start", "plan", "handoff", "filled", "state_badge"]
+    list_filter = ["week_start", "plan", "fulfillment", "skipped"]
+    search_fields = ["user__email", "user__first_name", "user__last_name"]
+    date_hierarchy = "week_start"
+    readonly_fields = ["user", "week_start", "skip_credit_id", "finalized_at", "created_at", "updated_at"]
+    fields = ["user", "week_start", "plan", "meals", "fulfillment", "skipped", "skip_credit_id", "finalized_at"]
+    inlines = [BoxItemInline]
+    actions = ["fill_with_picks"]
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related("user").prefetch_related("items")
+
+    @display(description="Customer", header=True)
+    def customer(self, box):
+        return [f"{box.user.first_name} {box.user.last_name}".strip() or box.user.email, box.user.email]
+
+    @display(description="Handoff", label={"Pickup": "info", "Delivery": "warning"})
+    def handoff(self, box):
+        return box.get_fulfillment_display()
+
+    @display(description="Meals")
+    def filled(self, box):
+        return f"{sum(item.quantity for item in box.items.all())} / {box.meals}"
+
+    @display(description="State", label={"Skipped": "danger", "Locked in": "success", "Open": "info"})
+    def state_badge(self, box):
+        if box.skipped:
+            return "Skipped"
+        return "Locked in" if boxes.is_locked(box.week_start) else "Open"
+
+    @admin.action(description="Fill empty slots with Becca's picks")
+    def fill_with_picks(self, request, queryset):
+        filled = 0
+        for box in queryset.filter(skipped=False):
+            boxes.fill_with_picks(box)
+            filled += 1
+        self.message_user(request, f"Filled {filled} box(es).")
+
+    def has_add_permission(self, request):
+        return False  # Boxes are started by subscribers from the app.
 
 
 # Header text on the admin home page (default: "Site administration").

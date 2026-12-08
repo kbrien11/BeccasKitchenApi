@@ -6,13 +6,15 @@ ALLERGY CHECK
 WHAT'S INSIDE ({{ meals }} meal{{ meals|pluralize }})
 {% for item in items %}- {{ item.quantity }} x {{ item.name }} (${{ item.unit_price }} each)
 {% endfor %}
-Subtotal ${{ order.subtotal }} · Delivery {% if order.delivery_fee %}${{ order.delivery_fee }}{% else %}free{% endif %} · Total ${{ order.total }} (paid by card)
+Subtotal ${{ order.subtotal }} · {% if order.fulfillment == "pickup" %}Pickup (free){% else %}Delivery {% if order.delivery_fee %}${{ order.delivery_fee }}{% else %}free{% endif %}{% endif %} · Total ${{ order.total }} (paid by card)
 
-DELIVER TO
+{% if order.fulfillment == "pickup" %}PICKUP: text them the pickup spot and time
+{{ order.first_name }} {{ order.last_name }}
+{% else %}DELIVER TO
 {{ order.first_name }} {{ order.last_name }}
 {{ order.address }}{% if order.apartment %}, {{ order.apartment }}{% endif %}
 {{ order.city }}, {{ order.state }} {{ order.zip_code }}
-Phone: {{ order.phone }} · Email: {{ order.email }}
+{% endif %}Phone: {{ order.phone }} · Email: {{ order.email }}
 {% if order.delivery_instructions %}Instructions: {{ order.delivery_instructions }}
 {% endif %}{% if children %}
 LITTLE ONES ON THIS ACCOUNT

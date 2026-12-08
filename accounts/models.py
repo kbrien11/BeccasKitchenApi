@@ -59,6 +59,8 @@ class User(AbstractUser):
     # Stripe billing (test or live, depending on STRIPE_SECRET_KEY).
     stripe_customer_id = models.CharField(max_length=255, blank=True)
     stripe_subscription_id = models.CharField(max_length=255, blank=True)
+    # Weekly plan delivered (paid add-on) instead of picked up.
+    weekly_delivery = models.BooleanField(default=False)
 
     USERNAME_FIELD = "email"
     REQUIRED_FIELDS = []
@@ -112,11 +114,16 @@ class Order(models.Model):
         Status.CANCELLED: set(),
     }
 
+    class Fulfillment(models.TextChoices):
+        PICKUP = "pickup", "Pickup"
+        DELIVERY = "delivery", "Delivery"
+
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.PROTECT,
         related_name="orders",
     )
+    fulfillment = models.CharField(max_length=10, choices=Fulfillment.choices, default=Fulfillment.PICKUP)
     status = models.CharField(
         max_length=20,
         choices=Status.choices,
@@ -127,11 +134,11 @@ class Order(models.Model):
     last_name = models.CharField(max_length=100)
     email = models.EmailField()
     phone = models.CharField(max_length=30)
-    address = models.CharField(max_length=255)
+    address = models.CharField(max_length=255, blank=True)  # Blank for pickup orders.
     apartment = models.CharField(max_length=100, blank=True)
-    city = models.CharField(max_length=100)
-    state = models.CharField(max_length=50)
-    zip_code = models.CharField(max_length=20)
+    city = models.CharField(max_length=100, blank=True)  # Blank for pickup orders.
+    state = models.CharField(max_length=50, blank=True)  # Blank for pickup orders.
+    zip_code = models.CharField(max_length=20, blank=True)  # Blank for pickup orders.
     delivery_instructions = models.TextField(blank=True)
 
     subtotal = models.DecimalField(max_digits=10, decimal_places=2)
@@ -284,3 +291,52 @@ class MealTasting(models.Model):
 
     def __str__(self):
         return f"{self.child.name} - meal {self.meal_id}: {self.reaction}"
+
+
+class WeeklyBox(models.Model):
+    """One subscriber's box for one week (pickup/delivery on that week's Thursday).
+
+    Created when the parent first opens it. Changes are allowed until the cutoff (see boxes.py);
+    after that any empty slots are filled with Becca's picks and the box is what gets cooked.
+    """
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="weekly_boxes")
+    week_start = models.DateField(help_text="Monday of the box's week.")
+    plan = models.CharField(max_length=20, choices=User.SubscriptionPlan.choices)
+    meals = models.PositiveSmallIntegerField(help_text="How many meals this box holds.")
+    fulfillment = models.CharField(max_length=10, choices=Order.Fulfillment.choices, default=Order.Fulfillment.PICKUP)
+    skipped = models.BooleanField(default=False)
+    # Stripe customer-balance credit given for a skipped week (so the next charge is lower).
+    skip_credit_id = models.CharField(max_length=255, blank=True)
+    finalized_at = models.DateTimeField(null=True, blank=True, help_text="When empty slots were filled and the box locked in.")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-week_start", "user_id"]
+        verbose_name = "weekly box"
+        verbose_name_plural = "weekly boxes"
+        constraints = [models.UniqueConstraint(fields=["user", "week_start"], name="one_box_per_user_per_week")]
+
+    def __str__(self):
+        return f"{self.user} · week of {self.week_start:%b %-d}"
+
+
+class BoxItem(models.Model):
+    class PickedBy(models.TextChoices):
+        PARENT = "parent", "Parent"
+        BECCA = "becca", "Becca's pick"
+
+    box = models.ForeignKey(WeeklyBox, on_delete=models.CASCADE, related_name="items")
+    meal_id = models.PositiveIntegerField()
+    quantity = models.PositiveSmallIntegerField(default=1)
+    picked_by = models.CharField(max_length=10, choices=PickedBy.choices)
+
+    class Meta:
+        ordering = ["meal_id"]
+        constraints = [
+            models.UniqueConstraint(fields=["box", "meal_id", "picked_by"], name="one_row_per_meal_and_picker"),
+        ]
+
+    def __str__(self):
+        return f"{self.quantity} x meal {self.meal_id} ({self.get_picked_by_display()})"
