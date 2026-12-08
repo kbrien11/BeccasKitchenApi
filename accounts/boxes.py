@@ -103,20 +103,34 @@ def eligible_meals(user, week_start):
     return [meal_id for meal_id in safe if MENU[meal_id]["min_age_months"] == earliest]
 
 
+def _items(box):
+    """The box's rows keyed by (meal_id, picked_by), loaded once per request and kept current by _change."""
+    if not hasattr(box, "_item_cache"):
+        box._item_cache = {(item.meal_id, item.picked_by): item for item in box.items.all()}
+    return box._item_cache
+
+
 def _units(box, picked_by=None):
     """Counter of meal_id -> quantity, optionally for one picker only."""
     counts = Counter()
-    for item in box.items.all():
+    for item in _items(box).values():
         if picked_by is None or item.picked_by == picked_by:
             counts[item.meal_id] += item.quantity
     return counts
 
 
 def _change(box, meal_id, picked_by, delta):
-    item, _ = BoxItem.objects.get_or_create(box=box, meal_id=meal_id, picked_by=picked_by, defaults={"quantity": 0})
+    items = _items(box)
+    key = (meal_id, picked_by)
+    item = items.get(key)
+    if item is None:
+        if delta > 0:
+            items[key] = BoxItem.objects.create(box=box, meal_id=meal_id, picked_by=picked_by, quantity=delta)
+        return
     item.quantity += delta
     if item.quantity <= 0:
         item.delete()
+        del items[key]
     else:
         item.save(update_fields=["quantity"])
 
@@ -209,7 +223,7 @@ def _open_box(user, week_start, at):
     if box is None or is_locked(week_start, at):
         closed = cutoff_for(week_start).strftime("%A %-I%p").replace("PM", "pm").replace("AM", "am")
         raise BoxError(f"This box is locked in. Changes closed {closed}.")
-    return WeeklyBox.objects.select_for_update().get(pk=box.pk)
+    return box  # Already locked for update by box_for, inside the caller's transaction.
 
 
 @transaction.atomic
@@ -264,6 +278,7 @@ def set_skipped(user, week_start, skipped, at=None):
         box.skip_credit_id = billing.credit_skipped_week(box)
         box.skipped = True
         box.items.all().delete()
+        box._item_cache = {}
     else:
         if box.skip_credit_id:
             billing.reverse_skip_credit(box)
@@ -302,7 +317,6 @@ def serialize(user, week_start, box, at=None):
     }
     if box is None:
         return data
-    box.refresh_from_db()
     parent = _units(box, PARENT)
     items = [
         {
@@ -311,7 +325,7 @@ def serialize(user, week_start, box, at=None):
             "quantity": item.quantity,
             "picked_by": item.picked_by,
         }
-        for item in box.items.all().order_by("picked_by", "meal_id")
+        for item in sorted(_items(box).values(), key=lambda item: (item.picked_by, item.meal_id))
     ]
     data.update({
         "plan": box.plan,
