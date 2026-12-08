@@ -73,7 +73,8 @@ def _children(user):
 def send_new_order_alert(order):
     items = list(order.items.all())
     meals = sum(item.quantity for item in items)
-    place = order.city or order.zip_code
+    is_pickup = order.fulfillment == order.Fulfillment.PICKUP
+    place = "pickup" if is_pickup else f"delivery to {order.city or order.zip_code}"
     context = {
         "order": order,
         "items": items,

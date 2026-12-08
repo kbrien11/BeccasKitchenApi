@@ -47,8 +47,11 @@ def _record(order, event_type, actor=None, request=None, from_status="", to_stat
 
 
 @transaction.atomic
-def place_order(user, items, delivery, request=None):
-    """Create an order with server-side prices. `items` is [{"meal_id", "quantity"}]."""
+def place_order(user, items, delivery, request=None, fulfillment=Order.Fulfillment.DELIVERY):
+    """Create an order with server-side prices. `items` is [{"meal_id", "quantity"}].
+
+    Pickup is free; delivery costs DELIVERY_FEE unless the subtotal reaches FREE_DELIVERY_MINIMUM.
+    """
     # Merge duplicate lines and validate against the menu.
     quantities = {}
     for item in items:
@@ -61,10 +64,14 @@ def place_order(user, items, delivery, request=None):
         raise OrderError("An order needs at least one item.")
 
     subtotal = sum((MENU[m]["price"] * q for m, q in quantities.items()), Decimal("0"))
-    delivery_fee = Decimal("0.00") if subtotal >= FREE_DELIVERY_MINIMUM else DELIVERY_FEE
+    if fulfillment == Order.Fulfillment.PICKUP or subtotal >= FREE_DELIVERY_MINIMUM:
+        delivery_fee = Decimal("0.00")
+    else:
+        delivery_fee = DELIVERY_FEE
 
     order = Order.objects.create(
         user=user,
+        fulfillment=fulfillment,
         subtotal=subtotal,
         delivery_fee=delivery_fee,
         total=subtotal + delivery_fee,
@@ -92,6 +99,7 @@ def place_order(user, items, delivery, request=None):
                 {"meal_id": m, "name": MENU[m]["name"], "unit_price": str(MENU[m]["price"]), "quantity": q}
                 for m, q in quantities.items()
             ],
+            "fulfillment": fulfillment,
             "subtotal": str(subtotal),
             "delivery_fee": str(delivery_fee),
             "total": str(order.total),

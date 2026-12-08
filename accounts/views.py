@@ -216,6 +216,7 @@ class OrderListView(APIView):
                 serializer.validated_data["items"],
                 serializer.validated_data["delivery"],
                 request=request,
+                fulfillment=serializer.validated_data["fulfillment"],
             )
         except OrderError as error:
             return Response({"detail": str(error)}, status=status.HTTP_400_BAD_REQUEST)
@@ -406,7 +407,7 @@ class OrderPayView(APIView):
 
 
 class PlanCheckoutView(APIView):
-    """POST {plan}: move to a paid weekly plan.
+    """POST {plan, delivery}: move to a paid weekly plan, picked up (default) or delivered.
 
     Returns {url} to pay on Stripe Checkout, or {user} when an existing subscription was switched.
     """
@@ -415,7 +416,8 @@ class PlanCheckoutView(APIView):
 
     def post(self, request):
         try:
-            result = billing.start_plan_change(request.user, request.data.get("plan"), request)
+            delivery = request.data.get("delivery") in (True, "true", "1", 1)
+            result = billing.start_plan_change(request.user, request.data.get("plan"), request, delivery=delivery)
         except (billing.BillingError, stripe.StripeError) as error:
             return _billing_error_response(error)
         if "user" in result:

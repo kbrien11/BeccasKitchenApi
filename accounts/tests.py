@@ -72,10 +72,11 @@ class OrdersApiTests(APITestCase):
         self.assertEqual(response.status_code, 201)
         data = response.data
 
-        # 3 x 5.50 + 1 x 6.00 = 22.50, under $50 so $5 delivery.
-        self.assertEqual(data["subtotal"], "22.50")
-        self.assertEqual(data["delivery_fee"], "5.00")
-        self.assertEqual(data["total"], "27.50")
+        # 3 x 8.00 + 1 x 8.50 = 32.50, under $60 so $7 delivery.
+        self.assertEqual(data["subtotal"], "32.50")
+        self.assertEqual(data["delivery_fee"], "7.00")
+        self.assertEqual(data["total"], "39.50")
+        self.assertEqual(data["fulfillment"], "delivery")
         self.assertEqual({i["meal_id"]: i["quantity"] for i in data["items"]}, {1: 3, 3: 1})
 
         self.assertEqual(len(data["events"]), 1)
@@ -83,11 +84,32 @@ class OrdersApiTests(APITestCase):
         self.assertEqual(event["event_type"], "created")
         self.assertEqual(event["to_status"], "pending")
         self.assertEqual(event["actor"], "you")
-        self.assertEqual(event["changes"]["total"], "27.50")
+        self.assertEqual(event["changes"]["total"], "39.50")
 
     def test_free_delivery_over_minimum(self):
-        data = self.place([{"meal_id": 4, "quantity": 8}]).data  # $56
+        data = self.place([{"meal_id": 4, "quantity": 8}]).data  # $76
         self.assertEqual(data["delivery_fee"], "0.00")
+
+    def test_pickup_is_free_and_needs_no_address(self):
+        contact = {k: DELIVERY[k] for k in ("first_name", "last_name", "email", "phone")}
+        response = self.client.post(
+            ORDERS_URL,
+            {"items": [{"meal_id": 1, "quantity": 2}], "delivery": contact, "fulfillment": "pickup"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["fulfillment"], "pickup")
+        self.assertEqual((response.data["delivery_fee"], response.data["total"]), ("0.00", "16.00"))
+
+    def test_delivery_needs_an_address(self):
+        contact = {k: DELIVERY[k] for k in ("first_name", "last_name", "email", "phone")}
+        response = self.client.post(
+            ORDERS_URL,
+            {"items": [{"meal_id": 1, "quantity": 2}], "delivery": contact, "fulfillment": "delivery"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(set(response.data["delivery"]), {"address", "city", "state", "zip_code"})
 
     def test_rejects_unknown_meal_and_empty_order(self):
         self.assertEqual(self.place([{"meal_id": 999, "quantity": 1}]).status_code, 400)
@@ -155,7 +177,7 @@ class OrderAdminAuditTests(APITestCase):
 
         browser = Client()
         browser.force_login(staff)
-        form = {**DELIVERY, "status": "confirmed", "phone": "516-555-0199", "apartment": "", "delivery_instructions": ""}
+        form = {**DELIVERY, "fulfillment": "delivery", "status": "confirmed", "phone": "516-555-0199", "apartment": "", "delivery_instructions": ""}
         # Inline management forms for items and events (no changes to either).
         for prefix, count in [("items", 1), ("events", 1)]:
             form.update({
@@ -197,22 +219,22 @@ class BalanceTests(APITestCase):
         from .models import Order
         from .orders import change_status, mark_paid
 
-        a = self.place(1, 2)  # 11.00 + 5.00 = 16.00
-        b = self.place(3, 1)  # 6.00 + 5.00 = 11.00
-        c = self.place(4, 8)  # 56.00, free delivery
+        a = self.place(1, 2)  # 16.00 + 7.00 = 23.00
+        b = self.place(3, 1)  # 8.50 + 7.00 = 15.50
+        c = self.place(4, 8)  # 76.00, free delivery
 
         data = self.client.get("/api/auth/me/balance/").data
-        self.assertEqual((str(data["balance"]), data["unpaid_orders"]), ("83.00", 3))
+        self.assertEqual((str(data["balance"]), data["unpaid_orders"]), ("114.50", 3))
 
         change_status(b, Order.Status.CANCELLED)
         mark_paid(c)
         data = self.client.get("/api/auth/me/balance/").data
-        self.assertEqual((str(data["balance"]), data["unpaid_orders"]), ("16.00", 1))
+        self.assertEqual((str(data["balance"]), data["unpaid_orders"]), ("23.00", 1))
 
         listing = self.client.get(ORDERS_URL).data
-        self.assertEqual(str(listing["balance"]), "16.00")
+        self.assertEqual(str(listing["balance"]), "23.00")
         owed = {o["id"]: o["amount_owed"] for o in listing["orders"]}
-        self.assertEqual(owed, {a.pk: "16.00", b.pk: "0.00", c.pk: "0.00"})
+        self.assertEqual(owed, {a.pk: "23.00", b.pk: "0.00", c.pk: "0.00"})
 
     def test_mark_paid_is_audited_and_blocked_for_cancelled(self):
         from .models import Order
@@ -221,7 +243,7 @@ class BalanceTests(APITestCase):
         order = mark_paid(self.place(2, 1), note="Cash on delivery")
         event = order.events.last()
         self.assertEqual(event.event_type, "paid")
-        self.assertEqual(event.changes, {"payment_status": ["unpaid", "paid"], "amount": "10.50"})
+        self.assertEqual(event.changes, {"payment_status": ["unpaid", "paid"], "amount": "15.00"})
         self.assertIsNotNone(order.paid_at)
 
         cancelled = change_status(self.place(2, 1), Order.Status.CANCELLED)
@@ -533,7 +555,7 @@ class StripeBillingTests(APITestCase):
         kwargs = create.call_args.kwargs
         self.assertEqual(kwargs["mode"], "payment")
         amounts = [(li["price_data"]["unit_amount"], li["quantity"]) for li in kwargs["line_items"]]
-        self.assertEqual(amounts, [(550, 2), (500, 1)])  # 2 x $5.50 + $5 delivery
+        self.assertEqual(amounts, [(800, 2), (700, 1)])  # 2 x $8.00 + $7 delivery
         self.assertTrue(kwargs["success_url"].startswith(f"https://beccaskitchen.netlify.app/orders/{order_id}?checkout=success"))
         self.assertEqual(Order.objects.get(pk=order_id).stripe_checkout_session_id, "cs_test_123")
 
@@ -578,7 +600,7 @@ class StripeBillingTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         kwargs = create.call_args.kwargs
         self.assertEqual(kwargs["mode"], "subscription")
-        self.assertEqual(kwargs["line_items"][0]["price_data"]["unit_amount"], 4500)
+        self.assertEqual(kwargs["line_items"][0]["price_data"]["unit_amount"], 8400)
         self.assertEqual(kwargs["line_items"][0]["price_data"]["recurring"], {"interval": "week"})
 
         event = stripe_obj({"type": "checkout.session.completed", "data": {"object": {
@@ -598,6 +620,27 @@ class StripeBillingTests(APITestCase):
             self.client.generic("POST", "/api/auth/billing/webhook/", b"{}", HTTP_STRIPE_SIGNATURE="t=1,v1=x")
         self.user.refresh_from_db()
         self.assertEqual((self.user.subscription_plan, self.user.stripe_subscription_id), ("free", ""))
+
+    @mock.patch("accounts.billing.stripe.Product.retrieve")
+    @mock.patch("accounts.billing.stripe.checkout.Session.create")
+    def test_plan_with_delivery_adds_weekly_fee(self, create, product):
+        create.return_value = stripe_obj({"id": "cs_sub", "url": "https://checkout.stripe.com/c/pay/cs_sub"})
+        response = self.client.post("/api/auth/me/billing/plan-checkout/", {"plan": "premium", "delivery": True}, format="json")
+        self.assertEqual(response.status_code, 200)
+        kwargs = create.call_args.kwargs
+        self.assertEqual(kwargs["line_items"][0]["price_data"]["unit_amount"], 13700)  # $129 + $8
+        self.assertEqual(kwargs["line_items"][0]["price_data"]["product"], "bk_plan_premium_delivery")
+        self.assertEqual(kwargs["metadata"]["delivery"], "1")
+
+        event = stripe_obj({"type": "checkout.session.completed", "data": {"object": {
+            "id": "cs_sub", "status": "complete", "customer": "cus_9", "subscription": "sub_9",
+            "metadata": {"kind": "subscription", "user_id": str(self.user.pk), "plan": "premium", "delivery": "1"},
+        }}})
+        with mock.patch("accounts.billing.stripe.Webhook.construct_event", return_value=event):
+            self.client.generic("POST", "/api/auth/billing/webhook/", b"{}", HTTP_STRIPE_SIGNATURE="t=1,v1=x")
+        self.user.refresh_from_db()
+        self.assertEqual((self.user.subscription_plan, self.user.weekly_delivery), ("premium", True))
+        self.assertTrue(self.client.get("/api/auth/me/").data["user"]["weekly_delivery"])
 
     def test_webhook_rejects_bad_signature(self):
         response = self.client.generic("POST", "/api/auth/billing/webhook/", b"{}", HTTP_STRIPE_SIGNATURE="bogus")

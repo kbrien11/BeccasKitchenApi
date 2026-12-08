@@ -59,6 +59,8 @@ class User(AbstractUser):
     # Stripe billing (test or live, depending on STRIPE_SECRET_KEY).
     stripe_customer_id = models.CharField(max_length=255, blank=True)
     stripe_subscription_id = models.CharField(max_length=255, blank=True)
+    # Weekly plan delivered (paid add-on) instead of picked up.
+    weekly_delivery = models.BooleanField(default=False)
 
     USERNAME_FIELD = "email"
     REQUIRED_FIELDS = []
@@ -112,11 +114,16 @@ class Order(models.Model):
         Status.CANCELLED: set(),
     }
 
+    class Fulfillment(models.TextChoices):
+        PICKUP = "pickup", "Pickup"
+        DELIVERY = "delivery", "Delivery"
+
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.PROTECT,
         related_name="orders",
     )
+    fulfillment = models.CharField(max_length=10, choices=Fulfillment.choices, default=Fulfillment.PICKUP)
     status = models.CharField(
         max_length=20,
         choices=Status.choices,
@@ -127,11 +134,11 @@ class Order(models.Model):
     last_name = models.CharField(max_length=100)
     email = models.EmailField()
     phone = models.CharField(max_length=30)
-    address = models.CharField(max_length=255)
+    address = models.CharField(max_length=255, blank=True)  # Blank for pickup orders.
     apartment = models.CharField(max_length=100, blank=True)
-    city = models.CharField(max_length=100)
-    state = models.CharField(max_length=50)
-    zip_code = models.CharField(max_length=20)
+    city = models.CharField(max_length=100, blank=True)  # Blank for pickup orders.
+    state = models.CharField(max_length=50, blank=True)  # Blank for pickup orders.
+    zip_code = models.CharField(max_length=20, blank=True)  # Blank for pickup orders.
     delivery_instructions = models.TextField(blank=True)
 
     subtotal = models.DecimalField(max_digits=10, decimal_places=2)
