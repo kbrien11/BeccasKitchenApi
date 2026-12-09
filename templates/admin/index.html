@@ -27,6 +27,37 @@
             {% endfor %}
         </div>
 
+        {% with total=total_made %}
+        {% component "unfold/components/card.html" with title="Total made" %}
+            <div class="flex flex-col gap-6 lg:flex-row lg:gap-12">
+                <div class="lg:w-1/3">
+                    <div class="font-semibold text-4xl text-font-important-light tracking-tight dark:text-font-important-dark">{{ total.net }}</div>
+                    <p class="leading-relaxed mt-1 mb-3 text-sm">
+                        Kept after refunds and Stripe fees{% if total.since %}, since {{ total.since|date:"M j, Y" }}{% endif %}{% if earnings_test_mode %} · <b>test payments</b>{% endif %}
+                    </p>
+                    <div class="flex flex-row gap-6 text-sm">
+                        <span><span class="block" style="opacity: .7;">Weekly plans</span><b class="text-font-important-light dark:text-font-important-dark">{{ total.plans }}</b></span>
+                        <span><span class="block" style="opacity: .7;">One-time orders</span><b class="text-font-important-light dark:text-font-important-dark">{{ total.orders }}</b></span>
+                        <span><span class="block" style="opacity: .7;">Payments</span><b class="text-font-important-light dark:text-font-important-dark">{{ total.count }}</b></span>
+                    </div>
+                </div>
+                <div class="grow">
+                    <div class="flex flex-row gap-3" style="align-items: flex-end; height: 8rem;" role="img" aria-label="Money kept in each of the last {{ total.months|length }} months">
+                        {% for month in total.months %}
+                            <div class="flex flex-col items-center justify-end gap-1 h-full grow" title="{{ month.label }}: {{ month.value }}">
+                                <span class="text-xs whitespace-nowrap {% if month.current %}font-semibold text-font-important-light dark:text-font-important-dark{% endif %}"{% if not month.current %} style="opacity: .7;"{% endif %}>{{ month.value }}</span>
+                                <div class="w-full rounded-t {% if month.current %}bg-primary-600{% else %}bg-primary-300 dark:bg-primary-800{% endif %}" style="height: {{ month.percent }}%; min-height: 2px;"></div>
+                            </div>
+                        {% endfor %}
+                    </div>
+                    <div class="flex flex-row gap-3 mt-2 text-xs">
+                        {% for month in total.months %}<span class="grow text-center {% if month.current %}font-semibold{% endif %}"{% if not month.current %} style="opacity: .7;"{% endif %}>{{ month.label }}</span>{% endfor %}
+                    </div>
+                </div>
+            </div>
+        {% endcomponent %}
+        {% endwith %}
+
         <div class="flex flex-col gap-4 lg:flex-row lg:gap-8">
             {% for stat in money_stats %}
                 {% component "unfold/components/card.html" with href=stat.href icon=stat.icon %}
@@ -56,7 +87,7 @@
                     <tbody>
                         {% for row in earnings %}
                             <tr class="{% if not forloop.last %}border-b border-base-200 dark:border-base-800{% endif %}">
-                                <td class="py-2 pr-4 whitespace-nowrap">{{ row.label }} <span class="opacity-60">· {{ row.count }} payment{{ row.count|pluralize }}</span></td>
+                                <td class="py-2 pr-4 whitespace-nowrap">{{ row.label }} <span style="opacity: .6;">· {{ row.count }} payment{{ row.count|pluralize }}</span></td>
                                 <td class="py-2 px-4 text-right">{{ row.plans }}</td>
                                 <td class="py-2 px-4 text-right">{{ row.orders }}</td>
                                 <td class="py-2 px-4 text-right">{% if row.refunded != "$0.00" %}−{{ row.refunded }}{% else %}—{% endif %}</td>
