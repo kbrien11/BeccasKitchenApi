@@ -287,6 +287,12 @@ UNFOLD = {
                 ],
             },
             {
+                "title": "Money",
+                "items": [
+                    {"title": "Payments", "icon": "payments", "link": reverse_lazy("admin:accounts_payment_changelist")},
+                ],
+            },
+            {
                 "title": "Families",
                 "items": [
                     {"title": "Customers", "icon": "group", "link": reverse_lazy("admin:accounts_user_changelist")},

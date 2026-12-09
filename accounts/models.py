@@ -340,3 +340,42 @@ class BoxItem(models.Model):
 
     def __str__(self):
         return f"{self.quantity} x meal {self.meal_id} ({self.get_picked_by_display()})"
+
+
+class Payment(models.Model):
+    """One Stripe charge: money in from a one-time order or a weekly plan, less refunds and Stripe's fee.
+
+    Filled from Stripe (webhooks, plus `manage.py sync_payments` for anything missed). Skip credits
+    aren't rows of their own: Stripe takes them off the next weekly charge, so they show up as a smaller amount.
+    """
+
+    class Kind(models.TextChoices):
+        ORDER = "order", "One-time order"
+        SUBSCRIPTION = "subscription", "Weekly plan"
+
+    stripe_charge_id = models.CharField(max_length=255, unique=True)
+    kind = models.CharField(max_length=20, choices=Kind.choices)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="payments"
+    )
+    order = models.ForeignKey(Order, on_delete=models.SET_NULL, null=True, blank=True, related_name="payments")
+    description = models.CharField(max_length=255, blank=True)
+    amount = models.DecimalField(max_digits=10, decimal_places=2, help_text="What the customer paid.")
+    refunded = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    fee = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"), help_text="Stripe's fee.")
+    livemode = models.BooleanField(default=False, help_text="False for Stripe test payments.")
+    paid_at = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-paid_at"]
+        indexes = [models.Index(fields=["livemode", "paid_at"])]
+
+    @property
+    def net(self):
+        """What Becca keeps: paid, minus refunds, minus Stripe's fee."""
+        return self.amount - self.refunded - self.fee
+
+    def __str__(self):
+        return f"${self.amount} {self.get_kind_display()} on {self.paid_at:%b %-d, %Y}"

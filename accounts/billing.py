@@ -6,6 +6,7 @@ A payment is recorded when Stripe tells us it succeeded, either through the webh
 without a webhook). Both paths call `fulfill_checkout_session`, which is idempotent.
 """
 import logging
+from datetime import datetime, timezone as dt_timezone
 from decimal import Decimal
 
 import stripe
@@ -13,7 +14,7 @@ from django.conf import settings
 from django.db import transaction
 
 from .menu import PLAN_DELIVERY_FEE
-from .models import Order, User
+from .models import Order, Payment, User
 from . import notifications
 from .orders import OrderError, mark_paid
 
@@ -343,6 +344,77 @@ def reverse_skip_credit(box):
     )
 
 
+# --- Money in (the Payment ledger) ---------------------------------------------
+
+CHARGE_EXPAND = ["balance_transaction", "payment_intent"]
+
+
+def _dollars(cents):
+    return (Decimal(cents or 0) / 100).quantize(Decimal("0.01"))
+
+
+def _id(value):
+    return value if isinstance(value, str) or value is None else value.get("id")
+
+
+@transaction.atomic
+def record_charge(charge):
+    """Save (or update) one Stripe charge in the Payment ledger. Safe to call any number of times.
+
+    `charge` should have balance_transaction and payment_intent expanded (see CHARGE_EXPAND), so we
+    get Stripe's fee and the order it paid for; without them the row is saved and filled in later.
+    """
+    if charge.get("status") != "succeeded":
+        return None
+
+    intent = charge.get("payment_intent")
+    metadata = (intent.get("metadata") if isinstance(intent, dict) else None) or charge.get("metadata") or {}
+    order = Order.objects.filter(pk=metadata.get("order_id")).first() if metadata.get("order_id") else None
+    if order is None and _id(intent):
+        order = Order.objects.filter(stripe_payment_intent_id=_id(intent)).first()
+
+    if order is not None:
+        kind, user, description = Payment.Kind.ORDER, order.user, f"Order #{order.pk}"
+    else:
+        # Every other charge on this account comes from a weekly plan.
+        kind = Payment.Kind.SUBSCRIPTION
+        user = User.objects.filter(stripe_customer_id=_id(charge.get("customer"))).first() if charge.get("customer") else None
+        description = charge.get("description") or "Weekly plan"
+
+    values = {
+        "kind": kind,
+        "user": user,
+        "order": order,
+        "description": description[:255],
+        "amount": _dollars(charge.get("amount")),
+        "refunded": _dollars(charge.get("amount_refunded")),
+        "livemode": bool(charge.get("livemode")),
+        "paid_at": datetime.fromtimestamp(charge["created"], tz=dt_timezone.utc),
+    }
+    balance = charge.get("balance_transaction")
+    if isinstance(balance, dict):  # Not expanded (or not ready yet): keep the fee we already have.
+        values["fee"] = _dollars(balance.get("fee"))
+    payment, _ = Payment.objects.update_or_create(stripe_charge_id=charge["id"], defaults=values)
+    return payment
+
+
+def refresh_charge(charge_id):
+    """Fetch a charge with its fee and order details, then record it."""
+    return record_charge(_plain(stripe.Charge.retrieve(charge_id, api_key=_key(), expand=CHARGE_EXPAND)))
+
+
+def sync_payments(since=None):
+    """Pull charges from Stripe into the ledger (catches anything a webhook missed). Returns how many were saved."""
+    params = {"limit": 100, "expand": [f"data.{field}" for field in CHARGE_EXPAND], "api_key": _key()}
+    if since is not None:
+        params["created"] = {"gte": int(since.timestamp())}
+    saved = 0
+    for charge in stripe.Charge.list(**params).auto_paging_iter():
+        if record_charge(_plain(charge)):
+            saved += 1
+    return saved
+
+
 def handle_webhook(payload, signature):
     """Verify and process a Stripe webhook. Raises ValueError/SignatureVerificationError if it's not genuine."""
     if not settings.STRIPE_WEBHOOK_SECRET:
@@ -354,4 +426,7 @@ def handle_webhook(payload, signature):
         fulfill_checkout_session(obj)
     elif event["type"] in ("customer.subscription.deleted", "customer.subscription.updated"):
         handle_subscription_change(obj)
+    elif event["type"] in ("charge.succeeded", "charge.refunded", "charge.updated"):
+        # Re-fetch so Stripe's fee and the order details come along (the event doesn't include them).
+        refresh_charge(obj["id"])
     return event["type"]

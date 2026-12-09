@@ -37,6 +37,39 @@
             {% endfor %}
         </div>
 
+        {% component "unfold/components/card.html" with title="Money in" %}
+            {% if earnings_test_mode %}
+                <p class="leading-relaxed mb-3 text-sm">Showing <b>Stripe test payments</b>. Real money shows here once the live Stripe key is in use.</p>
+            {% endif %}
+            <div class="overflow-x-auto">
+                <table class="w-full text-sm">
+                    <thead>
+                        <tr class="border-b border-base-200 dark:border-base-800 text-left">
+                            <th class="py-2 pr-4 font-normal"></th>
+                            <th class="py-2 px-4 font-normal text-right">Weekly plans</th>
+                            <th class="py-2 px-4 font-normal text-right">One-time orders</th>
+                            <th class="py-2 px-4 font-normal text-right">Refunds</th>
+                            <th class="py-2 px-4 font-normal text-right">Stripe fees</th>
+                            <th class="py-2 pl-4 font-normal text-right">You keep</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for row in earnings %}
+                            <tr class="{% if not forloop.last %}border-b border-base-200 dark:border-base-800{% endif %}">
+                                <td class="py-2 pr-4 whitespace-nowrap">{{ row.label }} <span class="opacity-60">· {{ row.count }} payment{{ row.count|pluralize }}</span></td>
+                                <td class="py-2 px-4 text-right">{{ row.plans }}</td>
+                                <td class="py-2 px-4 text-right">{{ row.orders }}</td>
+                                <td class="py-2 px-4 text-right">{% if row.refunded != "$0.00" %}−{{ row.refunded }}{% else %}—{% endif %}</td>
+                                <td class="py-2 px-4 text-right">−{{ row.fee }}</td>
+                                <td class="py-2 pl-4 text-right font-semibold text-font-important-light dark:text-font-important-dark">{{ row.net }}</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            <p class="leading-relaxed mt-3 mb-0 text-sm">Skipped weeks are already taken off the next weekly charge. <a class="text-primary-600" href="{{ payments_url }}">See every payment</a></p>
+        {% endcomponent %}
+
         {% with week=kitchen_week %}
         {% component "unfold/components/card.html" with title="Weekly boxes" %}
             <p class="leading-relaxed mb-3 text-sm">
