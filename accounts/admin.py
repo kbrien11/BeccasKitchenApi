@@ -1,15 +1,17 @@
 from django.contrib import admin, messages
+from django.shortcuts import redirect
+from django.urls import reverse
 from django.contrib.auth.admin import GroupAdmin as BaseGroupAdmin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 from django.contrib.auth.models import Group
 from unfold.admin import ModelAdmin, TabularInline
-from unfold.decorators import display
+from unfold.decorators import action, display
 from unfold.forms import AdminPasswordChangeForm, UserChangeForm, UserCreationForm
 
 from .dashboard import PAYMENT_BADGES, STATUS_BADGES
-from . import boxes
+from . import billing, boxes
 from .menu import MENU
-from .models import BoxItem, Child, Favorite, MealTasting, Order, OrderEvent, OrderItem, User, WeeklyBox
+from .models import BoxItem, Child, Favorite, MealTasting, Order, OrderEvent, OrderItem, Payment, User, WeeklyBox
 from .orders import DELIVERY_FIELDS, OrderError, change_status, mark_paid, record_field_changes
 
 
@@ -338,6 +340,60 @@ class WeeklyBoxAdmin(ModelAdmin):
 
     def has_add_permission(self, request):
         return False  # Boxes are started by subscribers from the app.
+
+
+# --- Money ----------------------------------------------------------------------
+
+@admin.register(Payment)
+class PaymentAdmin(ModelAdmin):
+    """Read-only ledger of what's come in through Stripe. Rows arrive by webhook or "Sync from Stripe"."""
+
+    list_display = ["paid_at", "customer", "kind_badge", "description", "amount", "refunded", "fee", "net_display", "mode"]
+    list_filter = ["kind", "livemode", "paid_at"]
+    search_fields = ["description", "user__email", "user__first_name", "user__last_name", "stripe_charge_id"]
+    date_hierarchy = "paid_at"
+    readonly_fields = [
+        "paid_at", "kind", "user", "order", "description", "amount", "refunded", "fee", "net_display",
+        "livemode", "stripe_charge_id", "created_at", "updated_at",
+    ]
+    fields = readonly_fields
+    actions_list = ["sync_from_stripe"]
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related("user")
+
+    @display(description="Customer", header=True)
+    def customer(self, payment):
+        if payment.user is None:
+            return ["Unknown", ""]
+        return [f"{payment.user.first_name} {payment.user.last_name}".strip() or payment.user.email, payment.user.email]
+
+    @display(description="Type", label={"Weekly plan": "success", "One-time order": "info"})
+    def kind_badge(self, payment):
+        return payment.get_kind_display()
+
+    @display(description="You keep")
+    def net_display(self, payment):
+        return payment.net
+
+    @display(description="Mode", label={"Live": "success", "Test": "warning"})
+    def mode(self, payment):
+        return "Live" if payment.livemode else "Test"
+
+    @action(description="Sync from Stripe", icon="sync", url_path="sync-from-stripe")
+    def sync_from_stripe(self, request):
+        try:
+            saved = billing.sync_payments()
+            self.message_user(request, f"Synced {saved} payment(s) from Stripe.")
+        except Exception as error:  # Shown to Becca instead of a server error page.
+            self.message_user(request, f"Couldn't reach Stripe: {error}", messages.ERROR)
+        return redirect(reverse("admin:accounts_payment_changelist"))
+
+    def has_add_permission(self, request):
+        return False  # Payments come from Stripe.
+
+    def has_change_permission(self, request, obj=None):
+        return False
 
 
 # Header text on the admin home page (default: "Site administration").

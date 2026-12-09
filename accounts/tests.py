@@ -909,3 +909,92 @@ class WeeklyBoxTests(APITestCase):
         self.at(NEXT_MONDAY)
         week = boxes_module.kitchen_week()
         self.assertEqual((week["boxes"], week["total_meals"], week["locked"]), (1, 12, True))
+
+
+from decimal import Decimal  # noqa: E402
+
+from . import billing  # noqa: E402
+from .dashboard import earnings  # noqa: E402
+from .models import Payment  # noqa: E402
+
+ET = ZoneInfo("America/New_York")
+
+
+def charge(**fields):
+    """A Stripe charge as it comes back with balance_transaction and payment_intent expanded."""
+    data = {
+        "id": "ch_1", "status": "succeeded", "amount": 9200, "amount_refunded": 0, "livemode": False,
+        "created": int(datetime(2026, 12, 9, 12, tzinfo=ET).timestamp()), "customer": "cus_9",
+        "description": "Subscription update", "metadata": {},
+        "payment_intent": {"id": "pi_1", "metadata": {}}, "balance_transaction": {"fee": 297},
+    }
+    data.update(fields)
+    return data
+
+
+@override_settings(STRIPE_SECRET_KEY="sk_test_fake", STRIPE_WEBHOOK_SECRET="whsec_fake")
+class PaymentLedgerTests(APITestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(email="parent@example.test", password="test-pass-123")
+        User.objects.filter(pk=self.user.pk).update(stripe_customer_id="cus_9")
+        self.client.force_authenticate(self.user)
+        self.order_id = self.client.post(
+            ORDERS_URL, {"items": [{"meal_id": 1, "quantity": 2}], "delivery": DELIVERY}, format="json"
+        ).data["id"]
+
+    def test_weekly_plan_charge_is_recorded_with_fee(self):
+        payment = billing.record_charge(charge())
+        self.assertEqual((payment.kind, payment.user, payment.order), ("subscription", self.user, None))
+        self.assertEqual((payment.amount, payment.fee, payment.net), (Decimal("92.00"), Decimal("2.97"), Decimal("89.03")))
+        self.assertFalse(payment.livemode)
+
+    def test_order_charge_is_matched_to_its_order(self):
+        payment = billing.record_charge(charge(id="ch_2", payment_intent={"id": "pi_2", "metadata": {"order_id": str(self.order_id)}}))
+        self.assertEqual((payment.kind, payment.order_id, payment.description), ("order", self.order_id, f"Order #{self.order_id}"))
+
+    def test_refund_updates_the_same_row_and_keeps_the_fee(self):
+        billing.record_charge(charge())
+        billing.record_charge(charge(amount_refunded=4600, balance_transaction="txn_1"))  # Fee not expanded this time.
+        payment = Payment.objects.get()
+        self.assertEqual((payment.refunded, payment.fee, payment.net), (Decimal("46.00"), Decimal("2.97"), Decimal("43.03")))
+
+    def test_failed_charges_are_ignored(self):
+        self.assertIsNone(billing.record_charge(charge(status="failed")))
+        self.assertFalse(Payment.objects.exists())
+
+    def test_webhook_refetches_the_charge_with_fee_and_order(self):
+        event = stripe_obj({"type": "charge.refunded", "data": {"object": {"id": "ch_1"}}})
+        with mock.patch("accounts.billing.stripe.Webhook.construct_event", return_value=event), \
+                mock.patch("accounts.billing.stripe.Charge.retrieve", return_value=stripe_obj(charge(amount_refunded=9200))) as retrieve:
+            response = self.client.generic("POST", "/api/auth/billing/webhook/", b"{}", HTTP_STRIPE_SIGNATURE="t=1,v1=x")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(retrieve.call_args.kwargs["expand"], ["balance_transaction", "payment_intent"])
+        self.assertEqual(Payment.objects.get().net, Decimal("-2.97"))  # Fully refunded: Stripe keeps its fee.
+
+    def test_sync_pulls_every_charge(self):
+        listing = mock.Mock()
+        listing.auto_paging_iter.return_value = [stripe_obj(charge()), stripe_obj(charge(id="ch_3", status="failed"))]
+        with mock.patch("accounts.billing.stripe.Charge.list", return_value=listing) as list_charges:
+            self.assertEqual(billing.sync_payments(), 1)
+        self.assertEqual(list_charges.call_args.kwargs["expand"], ["data.balance_transaction", "data.payment_intent"])
+
+    def test_earnings_by_period_count_only_this_stripe_mode(self):
+        billing.record_charge(charge())  # Wednesday Dec 9: this week.
+        billing.record_charge(charge(id="ch_4", amount=900, balance_transaction={"fee": 56},
+                                     created=int(datetime(2026, 12, 2, 12, tzinfo=ET).timestamp())))  # Last week.
+        billing.record_charge(charge(id="ch_5", livemode=True))  # Live money isn't mixed into test numbers.
+        rows = {row["label"]: row for row in earnings(at=datetime(2026, 12, 10, 9, tzinfo=ET))}
+        self.assertEqual(rows["This week"]["net"], "$89.03")
+        self.assertEqual((rows["This month"]["plans"], rows["This month"]["net"]), ("$101.00", "$97.47"))
+        self.assertEqual(rows["All time"]["count"], 2)
+
+    def test_admin_pages_show_the_money(self):
+        from django.test import Client
+
+        billing.record_charge(charge())
+        browser = Client()
+        browser.force_login(User.objects.create_superuser(email="becca@example.test", password="test-pass-123"))
+        home = browser.get(reverse("admin:index"))
+        self.assertContains(home, "Money in")
+        self.assertContains(home, "Stripe test payments")
+        self.assertEqual(browser.get(reverse("admin:accounts_payment_changelist")).status_code, 200)
