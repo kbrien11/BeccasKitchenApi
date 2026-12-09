@@ -914,7 +914,7 @@ class WeeklyBoxTests(APITestCase):
 from decimal import Decimal  # noqa: E402
 
 from . import billing  # noqa: E402
-from .dashboard import earnings  # noqa: E402
+from .dashboard import earnings, total_made  # noqa: E402
 from .models import Payment  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
@@ -988,6 +988,19 @@ class PaymentLedgerTests(APITestCase):
         self.assertEqual((rows["This month"]["plans"], rows["This month"]["net"]), ("$101.00", "$97.47"))
         self.assertEqual(rows["All time"]["count"], 2)
 
+    def test_total_made_adds_everything_up_by_month(self):
+        billing.record_charge(charge())  # Dec: weekly plan, keeps 89.03.
+        billing.record_charge(charge(id="ch_6", amount=3450, balance_transaction={"fee": 130},
+                                     payment_intent={"id": "pi_6", "metadata": {"order_id": str(self.order_id)}},
+                                     created=int(datetime(2026, 10, 20, 12, tzinfo=ET).timestamp())))  # Oct order, keeps 33.20.
+        billing.record_charge(charge(id="ch_7", livemode=True))  # Live: not in test numbers.
+        total = total_made(at=datetime(2026, 12, 10, 9, tzinfo=ET))
+        self.assertEqual((total["net"], total["plans"], total["orders"], total["count"]), ("$122.23", "$89.03", "$33.20", 2))
+        months = {month["label"]: month for month in total["months"]}
+        self.assertEqual(list(months), ["Jul", "Aug", "Sep", "Oct", "Nov", "Dec"])
+        self.assertEqual((months["Oct"]["value"], months["Nov"]["value"], months["Dec"]["percent"]), ("$33.20", "$0.00", 100))
+        self.assertTrue(months["Dec"]["current"])
+
     def test_admin_pages_show_the_money(self):
         from django.test import Client
 
@@ -996,5 +1009,7 @@ class PaymentLedgerTests(APITestCase):
         browser.force_login(User.objects.create_superuser(email="becca@example.test", password="test-pass-123"))
         home = browser.get(reverse("admin:index"))
         self.assertContains(home, "Money in")
+        self.assertContains(home, "Total made")
+        self.assertContains(home, "$89.03")
         self.assertContains(home, "Stripe test payments")
         self.assertEqual(browser.get(reverse("admin:accounts_payment_changelist")).status_code, 200)

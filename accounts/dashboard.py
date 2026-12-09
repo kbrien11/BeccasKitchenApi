@@ -3,7 +3,8 @@ from datetime import datetime, time, timedelta
 from decimal import Decimal
 
 from django.conf import settings
-from django.db.models import Count, Sum
+from django.db.models import Count, F, Sum
+from django.db.models.functions import TruncMonth
 from django.urls import reverse
 from django.utils import timezone
 
@@ -40,7 +41,7 @@ def earnings(at=None):
         ("This year", start_of(today.replace(month=1, day=1))),
         ("All time", None),
     ]
-    payments = Payment.objects.filter(livemode=settings.STRIPE_SECRET_KEY.startswith("sk_live_"))
+    payments = _payments()
     rows = []
     for label, since in periods:
         scope = payments.filter(paid_at__gte=since) if since else payments
@@ -58,6 +59,53 @@ def earnings(at=None):
             "net_value": amount - refunded - fee,
         })
     return rows
+
+
+def _payments():
+    """Payments for the Stripe mode in use: test numbers until the live key is set, then only real money."""
+    return Payment.objects.filter(livemode=settings.STRIPE_SECRET_KEY.startswith("sk_live_"))
+
+
+def total_made(at=None, months=6):
+    """All-time money kept (after refunds and Stripe fees), its split, and the last few months for a bar chart."""
+    payments = _payments()
+    net = F("amount") - F("refunded") - F("fee")
+    totals = payments.aggregate(net=Sum(net), count=Count("id"))
+    by_kind = dict(payments.values_list("kind").annotate(t=Sum(net)).values_list("kind", "t"))
+    first = payments.order_by("paid_at").values_list("paid_at", flat=True).first()
+
+    local = timezone.localtime(at or timezone.now(), boxes.KITCHEN_TZ)
+    month_starts = []
+    year, month = local.year, local.month
+    for _ in range(months):
+        month_starts.append(datetime(year, month, 1, tzinfo=boxes.KITCHEN_TZ))
+        year, month = (year, month - 1) if month > 1 else (year - 1, 12)
+    month_starts.reverse()
+    per_month = {
+        row["month"].date(): row["t"]
+        for row in payments.filter(paid_at__gte=month_starts[0])
+        .annotate(month=TruncMonth("paid_at", tzinfo=boxes.KITCHEN_TZ))
+        .values("month")
+        .annotate(t=Sum(net))
+    }
+    values = [per_month.get(start.date()) or Decimal("0") for start in month_starts]
+    peak = max(values + [Decimal("0")]) or Decimal("1")
+    return {
+        "net": _money(totals["net"]),
+        "count": totals["count"],
+        "plans": _money(by_kind.get(Payment.Kind.SUBSCRIPTION)),
+        "orders": _money(by_kind.get(Payment.Kind.ORDER)),
+        "since": first,
+        "months": [
+            {
+                "label": start.strftime("%b"),
+                "value": _money(value),
+                "percent": int(max(value, Decimal("0")) / peak * 100),
+                "current": i == len(values) - 1,
+            }
+            for i, (start, value) in enumerate(zip(month_starts, values))
+        ],
+    }
 
 
 def awaiting_badge(request):
@@ -88,6 +136,7 @@ def dashboard_callback(request, context):
 
     context.update({
         "earnings": money,
+        "total_made": total_made(),
         "payments_url": payments_url,
         "earnings_test_mode": not settings.STRIPE_SECRET_KEY.startswith("sk_live_"),
         "kitchen_stats": [
